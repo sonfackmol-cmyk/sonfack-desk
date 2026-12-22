@@ -1,6 +1,6 @@
 import { MarketFeed, type OhlcvCandle } from "./market.ts";
 import { hostCooling } from "./http.ts";
-import { loadState, saveState } from "./persist.ts";
+import { StateStore, defaultState, type PersistenceStatus } from "./persist.ts";
 import type {
   AgentId,
   BookLevel,
@@ -98,9 +98,24 @@ export class DeskEngine {
   private reservePollAt = 0;
   private reserves: { base: number; quote: number; quoteUsd?: number; solUsd: number; source: string } | null = null;
   private reservesPair = "";
+  private store = new StateStore();
+  private changeSaveTimer: NodeJS.Timeout | null = null;
+  private saving = false;
+  private resaveRequested = false;
+  private shuttingDown = false;
 
   async start(): Promise<void> {
-    this.state = await loadState();
+    // Load persisted state BEFORE any trading starts (Postgres when DATABASE_URL is set, else local file).
+    const saved = await this.store.load();
+    this.state = saved ?? defaultState();
+    if (saved) {
+      console.log(
+        `[persist] Restored state from ${this.store.backend}: cash $${this.state.cash.toFixed(2)}, ` +
+          `position ${this.state.position ? this.state.position.symbol : "none"}, trades ${this.state.trades.length}`,
+      );
+    } else {
+      console.log(`[persist] No saved state in ${this.store.backend}; starting fresh $100 wallet.`);
+    }
     this.state.paused = false;
     if (this.state.position && !this.state.position.pairAddress) {
       this.state.position.pairAddress = this.state.position.address;
@@ -146,9 +161,10 @@ export class DeskEngine {
     this.tickTimer = setInterval(() => {
       void this.tick();
     }, TICK_MS);
+    // Periodic save (~5s) so slow-moving fields (peak/trail price, logs) are persisted too.
     this.saveTimer = setInterval(() => {
       void this.flush();
-    }, 4000);
+    }, 5000);
     this.broadcast(true);
   }
 
@@ -308,6 +324,7 @@ export class DeskEngine {
       rules: RULES,
       paperTrading: true,
       realMarketData: true,
+      persistence: this.persistenceStatus(),
     };
   }
 
@@ -337,7 +354,7 @@ export class DeskEngine {
       this.noteFeed();
       if (!this.state.paused) await this.advancePhase();
       this.broadcast(false);
-      if (this.dirty) void this.flush();
+      if (this.dirty) this.scheduleChangeSave();
     } catch (err) {
       this.log("JOURNAL", `Engine tick recovered: ${err instanceof Error ? err.message : "unknown"}`);
     } finally {
@@ -1066,12 +1083,53 @@ export class DeskEngine {
   }
 
   private async flush(): Promise<void> {
-    try {
-      await saveState(this.persistable());
-      this.dirty = false;
-    } catch (err) {
-      this.log("JOURNAL", `Persist failed: ${err instanceof Error ? err.message : "disk"}`);
+    if (this.saving) {
+      this.resaveRequested = true;
+      return;
     }
+    this.saving = true;
+    try {
+      this.dirty = false;
+      const ok = await this.store.save(this.persistable());
+      if (!ok) this.dirty = true;
+    } finally {
+      this.saving = false;
+      if (this.resaveRequested && !this.shuttingDown) {
+        this.resaveRequested = false;
+        this.scheduleChangeSave();
+      }
+    }
+  }
+
+  /** Debounced save shortly after a state change (entry/exit/half/veto/pause...). */
+  private scheduleChangeSave(): void {
+    if (this.shuttingDown || this.changeSaveTimer) return;
+    this.changeSaveTimer = setTimeout(() => {
+      this.changeSaveTimer = null;
+      void this.flush();
+    }, 750);
+  }
+
+  persistenceStatus(): PersistenceStatus {
+    return this.store.status();
+  }
+
+  /** Graceful shutdown: stop timers and flush the latest state before exit. */
+  async shutdown(): Promise<void> {
+    this.shuttingDown = true;
+    if (this.tickTimer) clearInterval(this.tickTimer);
+    if (this.saveTimer) clearInterval(this.saveTimer);
+    if (this.changeSaveTimer) clearTimeout(this.changeSaveTimer);
+    // Wait for an in-flight tick/save to finish so the final snapshot is the latest.
+    const deadline = Date.now() + 5000;
+    while ((this.busy || this.saving) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (this.state) {
+      const ok = await this.store.save(this.persistable());
+      console.log(`[persist] Shutdown flush to ${this.store.backend} ${ok ? "ok" : "FAILED"}`);
+    }
+    await this.store.close();
   }
 
   private broadcast(force: boolean): void {

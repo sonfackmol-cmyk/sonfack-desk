@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -117,6 +118,60 @@ server.listen(PORT, "0.0.0.0", () => {
 
 await engine.start();
 engineReady = true;
+
+// Graceful shutdown (Render sends SIGTERM on deploys/restarts): flush state before exiting.
+let shuttingDown = false;
+async function gracefulShutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} received: saving state before exit`);
+  const force = setTimeout(() => {
+    console.error("Shutdown flush timed out; exiting");
+    process.exit(0);
+  }, 20_000);
+  force.unref();
+  try {
+    await engine.shutdown();
+  } catch (err) {
+    console.error("Shutdown flush error:", err instanceof Error ? err.message : err);
+  }
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1500).unref();
+}
+process.on("SIGTERM", () => void gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => void gracefulShutdown("SIGINT"));
+
+// Render starts the service with `npm start`, and npm does not forward SIGTERM to the
+// node process: npm just exits and the server keeps running until it is killed.
+// The npm process is the session leader, so watch it and flush state when it disappears.
+function sessionLeaderPid(): number | null {
+  try {
+    const stat = readFileSync("/proc/self/stat", "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const session = Number(fields[3]); // pid, ppid, pgrp, session
+    return Number.isFinite(session) && session > 0 ? session : null;
+  } catch {
+    return null;
+  }
+}
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+const leaderPid = sessionLeaderPid();
+if (leaderPid && leaderPid !== process.pid && processAlive(leaderPid)) {
+  const leaderWatch = setInterval(() => {
+    if (!processAlive(leaderPid)) {
+      clearInterval(leaderWatch);
+      void gracefulShutdown("Start process (session leader) exited");
+    }
+  }, 250);
+  leaderWatch.unref();
+}
 
 
 // Keep-alive on Render: ping our own public health endpoint every 5 minutes so the
