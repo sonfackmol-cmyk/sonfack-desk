@@ -186,7 +186,8 @@ export function drawMainChart(
     return fallbackGeom;
   }
 
-  // Compute Y bounds including active position markers if nearby
+  // Scale the price axis to the candle range only (+12% padding), like the reference video.
+  // Entry / target / stop / trail levels never stretch the scale; off-range levels get an edge label.
   let minP = Infinity;
   let maxP = -Infinity;
   for (const c of candles) {
@@ -194,18 +195,9 @@ export function drawMainChart(
     if (c.h > maxP) maxP = c.h;
   }
   const range = maxP - minP || maxP * 0.04 || 1e-9;
-  let lo = Math.max(1e-12, minP - range * 0.14);
-  let hi = maxP + range * 0.14;
-
+  const lo = Math.max(1e-12, minP - range * 0.12);
+  const hi = maxP + range * 0.12;
   const markers = snap.chart.markers;
-  const maybeInclude = (p: number | null) => {
-    if (typeof p === "number" && p > 0 && p >= minP * 0.72 && p <= maxP * 1.35) {
-      lo = Math.min(lo, p * 0.985);
-      hi = Math.max(hi, p * 1.015);
-    }
-  };
-  maybeInclude(markers.stopPrice);
-  maybeInclude(markers.trailPrice);
 
   const yOf = (price: number): number => {
     const t = (price - lo) / Math.max(hi - lo, 1e-12);
@@ -288,14 +280,14 @@ export function drawMainChart(
   drawLine(ma13, "#fb9f59", "rgba(251, 159, 89, 0.45)", 1.9);
   drawLine(ma5, "#b88cff", "rgba(184, 140, 255, 0.55)", 2.1);
 
-  // Active position reference lines (Entry / Stop / Trail)
+  // Active position reference lines (Entry / Target / Stop / Trail) — only when inside the visible range.
   let stopY: number | null = null;
   let entryX: number | null = null;
   let entryY: number | null = null;
 
   if (snap.position) {
     const pos = snap.position;
-    const drawLevel = (price: number, color: string, label: string) => {
+    const drawLevel = (price: number, color: string, label: string): number => {
       const ly = yOf(price);
       ctx.save();
       ctx.setLineDash([5, 5]);
@@ -308,19 +300,68 @@ export function drawMainChart(
       ctx.setLineDash([]);
       ctx.fillStyle = color;
       ctx.font = "700 10.5px 'JetBrains Mono', monospace";
-      ctx.fillText(label, plotX + plotW - 140, ly - 5);
+      ctx.textAlign = "right";
+      ctx.fillText(label, plotX + plotW - 8, ly - 5);
+      ctx.textAlign = "left";
       ctx.restore();
       return ly;
     };
 
-    entryY = drawLevel(pos.entryPrice, "rgba(138, 184, 255, 0.72)", `ENTRY ${fmtPrice(pos.entryPrice)}`);
-    entryX = plotX + plotW * 0.45;
+    type Edge = { price: number; color: string; text: string; kind: "entry" | "stop" };
+    const topEdge: Edge[] = [];
+    const botEdge: Edge[] = [];
+    const level = (price: number | null | undefined, color: string, label: string, kind: Edge["kind"]): number | null => {
+      if (typeof price !== "number" || !(price > 0)) return null;
+      if (price >= lo && price <= hi) return drawLevel(price, color, label);
+      (price > hi ? topEdge : botEdge).push({ price, color, text: `${label} ${price > hi ? "↑" : "↓"}`, kind });
+      return null;
+    };
+
+    entryY = level(pos.entryPrice, "rgba(138, 184, 255, 0.72)", `ENTRY ${fmtPrice(pos.entryPrice)}`, "entry");
+    if (entryY !== null) entryX = plotX + plotW * 0.45;
+    if (!pos.halved && typeof markers.halfPrice === "number" && markers.halfPrice > 0) {
+      level(markers.halfPrice, "rgba(52, 245, 165, 0.8)", `TARGET +100% ${fmtPrice(markers.halfPrice)}`, "entry");
+    }
     const activeStop = pos.trailPrice ?? pos.stopPrice;
-    stopY = drawLevel(
+    stopY = level(
       activeStop,
       pos.trailPrice ? "rgba(184, 140, 255, 0.85)" : "rgba(244, 91, 120, 0.82)",
       pos.trailPrice ? `TRAIL -18% ${fmtPrice(activeStop)}` : `STOP -12% ${fmtPrice(activeStop)}`,
+      "stop",
     );
+
+    const drawEdges = (list: Edge[], atTop: boolean) => {
+      list.sort((x, y) => (atTop ? x.price - y.price : y.price - x.price));
+      list.forEach((e, i) => {
+        ctx.save();
+        ctx.font = "700 10px 'JetBrains Mono', monospace";
+        const tw = ctx.measureText(e.text).width;
+        const bw = tw + 14;
+        const bh = 16;
+        const bx = plotX + plotW - 8 - bw - i * (bw + 8);
+        const by = atTop ? plotY + 3 : plotY + priceH - bh - 3;
+        ctx.fillStyle = "rgba(12, 15, 30, 0.86)";
+        ctx.strokeStyle = e.color;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, bw, bh, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = e.color;
+        ctx.textAlign = "center";
+        ctx.fillText(e.text, bx + bw / 2, by + 11.5);
+        ctx.textAlign = "left";
+        ctx.restore();
+        // Agents anchor on the edge indicator when the level is off-screen.
+        if (e.kind === "stop" && stopY === null) stopY = by + bh / 2;
+        if (e.kind === "entry" && entryY === null && e.text.startsWith("ENTRY")) {
+          entryY = by + bh / 2;
+          entryX = bx + bw / 2;
+        }
+      });
+    };
+    drawEdges(topEdge, true);
+    drawEdges(botEdge, false);
   }
 
   // Current price dashed line + glowing pill on right axis
