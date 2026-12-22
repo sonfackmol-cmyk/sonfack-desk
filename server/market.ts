@@ -1,4 +1,4 @@
-import { FeedError, anyRateLimited, fetchJson, rateLimitedHosts } from "./http.ts";
+import { FeedError, anyRateLimited, fetchJson, hostCooling, rateLimitedHosts } from "./http.ts";
 import type { Candidate, FeedStatus, MarketSource, MarketTrade } from "./types.ts";
 
 const DEX_BOOSTS = "https://api.dexscreener.com/token-boosts/latest/v1";
@@ -10,6 +10,24 @@ const GECKO_NEW = "https://api.geckoterminal.com/api/v2/networks/solana/new_pool
 const GECKO_POOL = "https://api.geckoterminal.com/api/v2/networks/solana/pools/";
 const RUGCHECK = "https://api.rugcheck.xyz/v1/tokens/";
 const SOL_RPC = "https://api.mainnet-beta.solana.com";
+export interface OhlcvCandle {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+}
+
+export interface PoolReserves {
+  base: number;
+  quote: number;
+  quoteUsd?: number;
+  solUsd: number;
+  at: number;
+  source: string;
+}
+
 const SOL_MINT = "So11111111111111111111111111111111111111112";
 
 interface DexPair {
@@ -19,7 +37,8 @@ interface DexPair {
   baseToken?: { address?: string; name?: string; symbol?: string };
   quoteToken?: { address?: string; symbol?: string };
   priceUsd?: string;
-  liquidity?: { usd?: number };
+  liquidity?: { usd?: number; base?: number; quote?: number };
+  priceNative?: string;
   volume?: { h1?: number; h24?: number };
   priceChange?: { h24?: number; m5?: number };
 }
@@ -275,6 +294,217 @@ export class MarketFeed {
     trades.sort((a, b) => b.ts - a.ts);
     if (trades.length > 0) this.lastRealTickAt = Date.now();
     return trades.slice(0, 40);
+  }
+
+
+  private ohlcvCache = new Map<string, { at: number; candles: OhlcvCandle[] }>();
+  private ohlcvFailAt = new Map<string, number>();
+  private tradesCache = new Map<string, { at: number; trades: MarketTrade[]; source: string }>();
+  private tradesFailAt = new Map<string, number>();
+  private poolReserves = new Map<string, PoolReserves>();
+
+  /** Real 1-minute OHLCV candles from GeckoTerminal, cached 45s, with backoff after failures. */
+  async loadOhlcvCandles(pairAddress: string): Promise<OhlcvCandle[]> {
+    const cached = this.ohlcvCache.get(pairAddress);
+    if (cached && Date.now() - cached.at < 45_000) return cached.candles;
+    const failedAt = this.ohlcvFailAt.get(pairAddress) ?? 0;
+    if (Date.now() - failedAt < 15_000) return cached?.candles ?? [];
+    try {
+      const url = `${GECKO_POOL}${pairAddress}/ohlcv/minute?aggregate=1&limit=60&currency=usd`;
+      const payload = (await this.geckoJson(url)) as {
+        data?: { attributes?: { ohlcv_list?: Array<[number, number, number, number, number, number]> } };
+      };
+      const candles = (payload.data?.attributes?.ohlcv_list ?? [])
+        .map((r) => ({ t: num(r[0]) * 1000, o: num(r[1]), h: num(r[2]), l: num(r[3]), c: num(r[4]), v: num(r[5]) }))
+        .filter((c) => c.c > 0 && c.o > 0)
+        .sort((a, b) => a.t - b.t);
+      if (candles.length > 0) {
+        this.ohlcvCache.set(pairAddress, { at: Date.now(), candles });
+        this.ohlcvFailAt.delete(pairAddress);
+        this.lastRealTickAt = Date.now();
+        return candles;
+      }
+      this.ohlcvFailAt.set(pairAddress, Date.now());
+    } catch {
+      this.ohlcvFailAt.set(pairAddress, Date.now());
+    }
+    return cached?.candles ?? [];
+  }
+
+  /**
+   * For pools with little 1-minute history (brand-new pools), build real candles from the
+   * pool's actual swaps (GeckoTerminal trades, up to 300), bucketed by equal trade count.
+   */
+  async loadTradeCandles(pairAddress: string, target = 54): Promise<OhlcvCandle[]> {
+    try {
+      const payload = (await this.geckoJson(`${GECKO_POOL}${pairAddress}/trades?limit=300`)) as {
+        data?: Array<{ attributes?: { block_timestamp?: string; kind?: string; volume_in_usd?: string; price_from_in_usd?: string; price_to_in_usd?: string } }>;
+      };
+      const pts = (payload.data ?? [])
+        .map((row) => {
+          const a = row.attributes ?? {};
+          const price = a.kind === "buy" ? num(a.price_to_in_usd) || num(a.price_from_in_usd) : num(a.price_from_in_usd) || num(a.price_to_in_usd);
+          return { t: a.block_timestamp ? Date.parse(a.block_timestamp) : 0, price, v: num(a.volume_in_usd) };
+        })
+        .filter((p) => p.price > 0 && p.t > 0)
+        .sort((a, b) => a.t - b.t);
+      if (pts.length < 4) return [];
+      const buckets = Math.min(target, Math.max(2, Math.floor(pts.length / 2)));
+      const out: OhlcvCandle[] = [];
+      for (let i = 0; i < buckets; i += 1) {
+        const start = Math.floor((i * pts.length) / buckets);
+        const end = Math.max(start + 1, Math.floor(((i + 1) * pts.length) / buckets));
+        const slice = pts.slice(start, end);
+        const o = out.length ? out[out.length - 1].c : slice[0].price;
+        const prices = slice.map((p) => p.price);
+        out.push({
+          t: slice[0].t,
+          o,
+          h: Math.max(o, ...prices),
+          l: Math.min(o, ...prices),
+          c: prices[prices.length - 1],
+          v: slice.reduce((s, p) => s + p.v, 0),
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Real pool swaps. Primary: GeckoTerminal pool trades. If GeckoTerminal is rate limited
+   * or empty, decode the pool's real on-chain swaps from Solana RPC transaction history
+   * (vault balance deltas of the pool account). Never fabricates rows.
+   */
+  async loadPoolTrades(
+    pairAddress: string,
+    baseMint: string,
+    tokenPriceUsd: number,
+  ): Promise<{ trades: MarketTrade[]; source: string }> {
+    const cached = this.tradesCache.get(pairAddress);
+    if (cached && Date.now() - cached.at < 12_000) return { trades: cached.trades, source: cached.source };
+    let trades: MarketTrade[] = [];
+    let source = "";
+    const geckoFailedAt = this.tradesFailAt.get(pairAddress) ?? 0;
+    if (Date.now() - geckoFailedAt >= 20_000 && !hostCooling(GECKO_POOL)) {
+      try {
+        trades = await this.loadTrades(pairAddress);
+        if (trades.length > 0) source = "geckoterminal";
+      } catch {
+        this.tradesFailAt.set(pairAddress, Date.now());
+      }
+    }
+    if (trades.length === 0) {
+      try {
+        trades = await this.loadRpcTrades(pairAddress, baseMint, tokenPriceUsd);
+        if (trades.length > 0) source = "solana-rpc";
+      } catch {
+        // keep previous cache
+      }
+    }
+    if (trades.length > 0) {
+      const entry = { at: Date.now(), trades, source };
+      this.tradesCache.set(pairAddress, entry);
+      return { trades, source };
+    }
+    if (cached) return { trades: cached.trades, source: cached.source };
+    return { trades: [], source: "" };
+  }
+
+  private async loadRpcTrades(pairAddress: string, baseMint: string, tokenPriceUsd: number): Promise<MarketTrade[]> {
+    const sigs = (await rpc("getSignaturesForAddress", [pairAddress, { limit: 14 }])) as Array<{
+      signature: string;
+      blockTime?: number;
+      err?: unknown;
+    }>;
+    const ok = (sigs ?? []).filter((s) => !s.err).slice(0, 12);
+    const out: MarketTrade[] = [];
+    type Bal = { owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number | null } };
+    for (let i = 0; i < ok.length; i += 4) {
+      const batch = ok.slice(i, i + 4);
+      const txs = await Promise.all(
+        batch.map((s) =>
+          rpc("getTransaction", [s.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 0 }]).catch(() => null),
+        ),
+      );
+      txs.forEach((tx, j) => {
+        const meta = (tx as { meta?: { preTokenBalances?: Bal[]; postTokenBalances?: Bal[]; err?: unknown } } | null)?.meta;
+        if (!meta || meta.err) return;
+        const amount = (arr: Bal[] | undefined, mint: string) => {
+          const row = (arr ?? []).find((b) => b.owner === pairAddress && b.mint === mint);
+          return row ? Number(row.uiTokenAmount?.uiAmount ?? 0) : NaN;
+        };
+        const preBase = amount(meta.preTokenBalances, baseMint);
+        const postBase = amount(meta.postTokenBalances, baseMint);
+        const preQuote = amount(meta.preTokenBalances, SOL_MINT);
+        const postQuote = amount(meta.postTokenBalances, SOL_MINT);
+        if (![preBase, postBase, preQuote, postQuote].every((v) => Number.isFinite(v))) return;
+        const dBase = postBase - preBase;
+        const dQuote = postQuote - preQuote;
+        if (Math.abs(dBase) <= 0 || Math.abs(dQuote) <= 0) return;
+        // Pool base reserve falls => trader bought the token; rises => trader sold.
+        const side: "buy" | "sell" = dBase < 0 ? "buy" : "sell";
+        const priceSol = Math.abs(dQuote) / Math.abs(dBase);
+        const priceUsd = tokenPriceUsd > 0 ? tokenPriceUsd : 0;
+        const reserves = this.poolReserves.get(pairAddress);
+        const solUsd = reserves?.solUsd ?? 0;
+        const sizeUsd = solUsd > 0 ? Math.abs(dQuote) * solUsd : Math.abs(dBase) * priceUsd;
+        const px = solUsd > 0 ? priceSol * solUsd : priceUsd;
+        if (!(px > 0) || !(sizeUsd > 0)) return;
+        out.push({
+          ts: (batch[j].blockTime ?? Math.floor(Date.now() / 1000)) * 1000,
+          side,
+          price: px,
+          sizeUsd,
+          tx: batch[j].signature,
+        });
+      });
+    }
+    out.sort((a, b) => b.ts - a.ts);
+    return out;
+  }
+
+  /** Real pool reserves (DexScreener liquidity.base / liquidity.quote), cached 20s. */
+  async loadReserves(candidate: { address: string; pairAddress: string; priceUsd: number; liquidityUsd: number }): Promise<PoolReserves | null> {
+    const cached = this.poolReserves.get(candidate.pairAddress);
+    if (cached && Date.now() - cached.at < 20_000) return cached;
+    try {
+      const payload = (await fetchJson(`${DEX_TOKENS}${candidate.address}`)) as { pairs?: DexPair[] };
+      const pair = (payload.pairs ?? []).find((p) => p.pairAddress === candidate.pairAddress);
+      const base = num(pair?.liquidity?.base);
+      const quote = num(pair?.liquidity?.quote);
+      const priceUsd = num(pair?.priceUsd) || candidate.priceUsd;
+      const priceNative = num(pair?.priceNative);
+      if (base > 0 && quote > 0) {
+        const res: PoolReserves = {
+          base,
+          quote,
+          solUsd: priceNative > 0 ? priceUsd / priceNative : 0,
+          at: Date.now(),
+          source: "dexscreener",
+        };
+        this.poolReserves.set(candidate.pairAddress, res);
+        return res;
+      }
+    } catch {
+      // fall through to liquidity-based estimate
+    }
+    // Fallback: GeckoTerminal / DexScreener total liquidity (USD), split 50/50 across the two sides.
+    const liq = candidate.liquidityUsd;
+    if (liq > 0 && candidate.priceUsd > 0) {
+      const res: PoolReserves = {
+        base: liq / 2 / candidate.priceUsd,
+        quote: 0,
+        quoteUsd: liq / 2,
+        solUsd: 0,
+        at: Date.now(),
+        source: "liquidity-usd",
+      };
+      this.poolReserves.set(candidate.pairAddress, res);
+      return res;
+    }
+    return cached ?? null;
   }
 
   async loadRisk(candidate: Candidate): Promise<Candidate> {

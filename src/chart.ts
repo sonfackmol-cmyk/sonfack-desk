@@ -173,7 +173,12 @@ export function drawMainChart(
   ctx.fillStyle = sweepGrad;
   ctx.fillRect(Math.max(plotX, sweepX - 70), plotY, 88, plotH);
 
-  const candles = buildCandles(snap.chart.prices, 54);
+  const real = (snap.chart.candles ?? []).filter((k) => k.c > 0 && k.o > 0).slice(-56);
+  const maxVol = Math.max(1e-12, ...real.map((k) => k.v));
+  const candles: Candle[] =
+    real.length >= 2
+      ? real.map((k) => ({ o: k.o, h: Math.max(k.h, k.o, k.c), l: Math.min(k.l || k.c, k.o, k.c), c: k.c, vol: Math.max(0.06, k.v / maxVol) }))
+      : buildCandles(snap.chart.prices, 54);
   if (candles.length === 0) {
     ctx.fillStyle = "#8490b0";
     ctx.font = "600 13px 'JetBrains Mono', monospace";
@@ -385,7 +390,11 @@ export function drawMainChart(
   const nowTs = snap.serverTime || Date.now();
   for (let i = 0; i < 5; i += 1) {
     const tx = plotX + (plotW / 5) * (i + 0.5);
-    const t = new Date(nowTs - (4 - i) * 45_000);
+    let t = new Date(nowTs - (4 - i) * 45_000);
+    if (real.length >= 2) {
+      const idx = Math.max(0, Math.min(real.length - 1, Math.floor(((i + 0.5) / 5) * real.length)));
+      t = new Date(real[idx].t);
+    }
     const lbl = t.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
     ctx.fillText(lbl, tx, h - 7);
   }

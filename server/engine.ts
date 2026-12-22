@@ -1,4 +1,5 @@
-import { MarketFeed } from "./market.ts";
+import { MarketFeed, type OhlcvCandle } from "./market.ts";
+import { hostCooling } from "./http.ts";
 import { loadState, saveState } from "./persist.ts";
 import type {
   AgentId,
@@ -90,6 +91,13 @@ export class DeskEngine {
   private busy = false;
   private riskReady = false;
   private lastFeedLog = "";
+  private chartCandles: OhlcvCandle[] = [];
+  private chartCandlesPair = "";
+  private chartHistoryPair = "";
+  private tradesSource = "";
+  private reservePollAt = 0;
+  private reserves: { base: number; quote: number; quoteUsd?: number; solUsd: number; source: string } | null = null;
+  private reservesPair = "";
 
   async start(): Promise<void> {
     this.state = await loadState();
@@ -226,6 +234,10 @@ export class DeskEngine {
       chart: {
         symbol: this.candidate?.symbol ?? "SOL",
         prices: this.prices.slice(),
+        candles:
+          this.chartCandlesPair && this.chartCandlesPair === this.candidate?.pairAddress
+            ? this.chartCandles.map((c) => ({ ...c }))
+            : [],
         trend,
         markers: {
           entryIndex: pos ? pos.entryIndex : null,
@@ -342,14 +354,25 @@ export class DeskEngine {
   }
 
   private async hydrateActiveChart(): Promise<void> {
-    if (!this.candidate) return;
+    const candidate = this.candidate;
+    if (!candidate) return;
+    const pair = candidate.pairAddress;
     try {
-      const closes = await this.market.loadOhlcv(this.candidate.pairAddress);
-      if (closes.length > 0) {
-        this.prices = closes;
-        this.lastPrice = closes[closes.length - 1];
-        this.openPrice = closes[0];
-        this.candidate.priceUsd = this.lastPrice;
+      let candles = await this.market.loadOhlcvCandles(pair);
+      if (candles.length < 36 && !hostCooling("https://api.geckoterminal.com/")) {
+        const tradeCandles = await this.market.loadTradeCandles(pair);
+        if (tradeCandles.length > candles.length) candles = tradeCandles;
+      }
+      if (this.candidate?.pairAddress !== pair) return;
+      if (candles.length > 0) {
+        this.chartCandles = candles.map((c) => ({ ...c }));
+        this.chartCandlesPair = pair;
+        const history = candles.map((c) => c.c);
+        const live = this.lastPrice > 0 ? [this.lastPrice] : [];
+        this.prices = [...history, ...live].slice(-240);
+        if (!(this.lastPrice > 0)) this.lastPrice = history[history.length - 1];
+        this.openPrice = history[0];
+        this.chartHistoryPair = pair;
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : "OHLCV unavailable";
@@ -387,10 +410,15 @@ export class DeskEngine {
     if (now - this.tradePollAt >= TRADE_POLL_MS) {
       this.tradePollAt = now;
       try {
-        const trades = await this.market.loadTrades(this.candidate.pairAddress);
+        const loaded = await this.market.loadPoolTrades(
+          this.candidate.pairAddress,
+          this.candidate.address,
+          this.candidate.priceUsd,
+        );
+        const trades = loaded.trades;
         if (trades.length > 0) {
           this.marketTrades = trades;
-          this.rebuildBookFromTrades(trades);
+          this.tradesSource = loaded.source;
           const latest = trades[0];
           if (latest?.price > 0 && now - this.pricePollAt < 1500) this.applyLivePrice(latest.price);
         }
@@ -406,16 +434,39 @@ export class DeskEngine {
         }
       }
     }
-    if (this.prices.length < 8 && now - this.ohlcvPollAt >= 12000) {
+    const historyMissing = this.chartHistoryPair !== this.candidate.pairAddress;
+    const refreshDue = now - this.ohlcvPollAt >= 60_000;
+    if ((historyMissing || this.prices.length < 8 || refreshDue) && now - this.ohlcvPollAt >= (historyMissing ? 6000 : 12000)) {
       this.ohlcvPollAt = now;
       void this.hydrateActiveChart();
     }
+    if (now - this.reservePollAt >= 15_000 || this.reservesPair !== this.candidate.pairAddress) {
+      this.reservePollAt = now;
+      const pair = this.candidate.pairAddress;
+      try {
+        const res = await this.market.loadReserves(this.candidate);
+        if (res && this.candidate?.pairAddress === pair) {
+          this.reserves = res;
+          this.reservesPair = pair;
+          this.rebuildAmmDepth();
+        }
+      } catch {
+        // keep last real reserves
+      }
+    }
+    if (this.reservesPair === this.candidate.pairAddress) this.rebuildAmmDepth();
   }
 
   private applyLivePrice(price: number): void {
     if (!(price > 0)) return;
     this.lastPrice = price;
     if (this.candidate) this.candidate.priceUsd = price;
+    if (this.chartCandlesPair && this.chartCandlesPair === this.candidate?.pairAddress && this.chartCandles.length > 0) {
+      const last = this.chartCandles[this.chartCandles.length - 1];
+      last.c = price;
+      last.h = Math.max(last.h, price);
+      last.l = Math.min(last.l, price);
+    }
     const prev = this.prices[this.prices.length - 1];
     if (prev !== price) {
       this.prices.push(price);
@@ -507,6 +558,12 @@ export class DeskEngine {
     this.marketTrades = [];
     this.asks = [];
     this.bids = [];
+    this.chartCandles = [];
+    this.chartCandlesPair = "";
+    this.chartHistoryPair = "";
+    this.ohlcvPollAt = 0;
+    this.tradePollAt = 0;
+    this.reservePollAt = 0;
     this.checks = [
       { id: "authority", label: "Permissions / Authority check", status: "pending" },
       { id: "flow", label: "Detecting flow", status: "pending" },
@@ -841,6 +898,37 @@ export class DeskEngine {
     this.parkAgents();
     this.fly("WAIT", 0.5, 0.78, "cooldown");
     this.log("WAIT", reason === "veto" ? "Cooldown after veto. Next live scan queued." : "Position closed. Scanning next live pair.");
+  }
+
+  /**
+   * AMM depth from the pool's real reserves with constant-product math (x*y=k).
+   * Asks/bids at +/-0.25%, 0.5%, 1%, 2%: USD size that moves the price to each level.
+   */
+  private rebuildAmmDepth(): void {
+    const r = this.reserves;
+    if (!r || !(r.base > 0)) return;
+    const price = this.lastPrice > 0 ? this.lastPrice : this.candidate?.priceUsd ?? 0;
+    if (!(price > 0)) return;
+    const quoteUsd = r.quote > 0 && r.solUsd > 0 ? r.quote * r.solUsd : r.quoteUsd ?? 0;
+    if (!(quoteUsd > 0)) return;
+    const steps = [0.0025, 0.005, 0.01, 0.02];
+    let askCum = 0;
+    const asks = steps.map((d) => {
+      const cum = quoteUsd * (Math.sqrt(1 + d) - 1);
+      const size = cum - askCum;
+      askCum = cum;
+      return { price: price * (1 + d), size, depth: cum };
+    });
+    let bidCum = 0;
+    const bids = steps.map((d) => {
+      const cum = quoteUsd * (1 - Math.sqrt(1 - d));
+      const size = cum - bidCum;
+      bidCum = cum;
+      return { price: price * (1 - d), size, depth: cum };
+    });
+    const maxDepth = Math.max(askCum, bidCum, 1e-9);
+    this.asks = asks.reverse().map((row) => ({ ...row, depth: row.depth / maxDepth }));
+    this.bids = bids.map((row) => ({ ...row, depth: row.depth / maxDepth }));
   }
 
   private rebuildBookFromTrades(trades: MarketTrade[]): void {

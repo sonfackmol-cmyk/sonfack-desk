@@ -498,7 +498,7 @@ export class AgentChoreographer {
       const slot = anchors.slots[idx];
       if (slot) {
         st.homeX = slot.x;
-        st.homeY = slot.y - 34;
+        st.homeY = slot.y - 44;
         st.padY = slot.y - 8;
       }
     });
@@ -591,7 +591,7 @@ export class AgentChoreographer {
     ctx.save();
     // Outer soft ellipse
     ctx.beginPath();
-    ctx.ellipse(st.homeX, st.padY, 39, 9.5, 0, 0, Math.PI * 2);
+    ctx.ellipse(st.homeX, st.padY, 48, 11, 0, 0, Math.PI * 2);
     ctx.fillStyle = away ? "rgba(18, 26, 48, 0.45)" : "rgba(16, 22, 42, 0.65)";
     ctx.fill();
     ctx.strokeStyle = st.def.color;
@@ -603,7 +603,7 @@ export class AgentChoreographer {
 
     // Inner glowing ring
     ctx.beginPath();
-    ctx.ellipse(st.homeX, st.padY, 24, 5.5, 0, 0, Math.PI * 2);
+    ctx.ellipse(st.homeX, st.padY, 30, 6.5, 0, 0, Math.PI * 2);
     ctx.globalAlpha = away ? 0.35 : 0.5;
     ctx.lineWidth = 1.1;
     ctx.stroke();
@@ -713,7 +713,7 @@ export class AgentChoreographer {
   }
 
   private drawOrb(ctx: CanvasRenderingContext2D, st: AgentState, now: number, flying: boolean): void {
-    const r = flying ? 32 : 27;
+    const r = flying ? 45 : 38;
     const speed = Math.hypot(st.vx, st.vy);
     const stretch = flying ? Math.min(0.18, speed * 0.012) : 0;
     const angle = flying && speed > 1.2 ? Math.atan2(st.vy, st.vx) : Math.sin(now * 0.0028 + st.index) * 0.14;

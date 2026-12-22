@@ -238,6 +238,7 @@ export interface DeskSnapshot {
   chart: {
     symbol: string;
     prices: number[];
+    candles?: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }>;
     trend: "up" | "down";
     markers: {
       entryIndex: number | null;

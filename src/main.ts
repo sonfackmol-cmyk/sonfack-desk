@@ -218,7 +218,7 @@ app.innerHTML = `
       <div class="panel data-card">
         <div class="data-head">
           <h3>Order Book</h3>
-          <span class="meta muted">Depth</span>
+          <span class="meta muted" id="obMeta" title="Solana AMM pools have no order book. Depth is derived from the pool's real reserves with constant-product math (x·y=k): USD size that moves price by ±0.25%, ±0.5%, ±1%, ±2%.">AMM depth</span>
         </div>
         <div class="ob-head"><span>Price</span><span>Size</span><span>Total</span></div>
         <div class="ob-rows" id="obAsks"></div>
