@@ -1,0 +1,29 @@
+{
+  "name": "sonfack-desk",
+  "version": "1.0.0",
+  "description": "Sonfack Desk Advanced — 24/7 animated multi-agent Solana DEX paper-trading terminal",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "icons": "python3 scripts/generate-icons.py",
+    "build": "vite build",
+    "start": "tsx server/index.ts",
+    "dev": "tsx server/index.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "tsx": "^4.23.16",
+    "vite": "^8.4.5",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "typescript": "^7.1.2"
+  }
+}

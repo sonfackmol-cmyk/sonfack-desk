@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Sonfack Desk">
+  <rect width="128" height="128" rx="28" fill="#0F111A"/>
+  <rect x="8" y="8" width="112" height="112" rx="22" fill="#13141E" stroke="#00E5FF" stroke-opacity="0.35"/>
+  <circle cx="64" cy="64" r="38" fill="none" stroke="#00E5FF" stroke-width="4"/>
+  <path d="M46 50c0-8 8-14 18-14s18 5 18 12c0 16-36 8-36 24 0 8 8 14 18 14s18-6 18-14" fill="none" stroke="#00E5FF" stroke-width="6" stroke-linecap="round"/>
+  <circle cx="96" cy="34" r="6" fill="#FF3B6B"/>
+</svg>
