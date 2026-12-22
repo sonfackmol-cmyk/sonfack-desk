@@ -256,6 +256,8 @@ export interface PersistedState {
   cooldownUntil?: number;
   // One-shot boot migrations already applied (persisted so each runs exactly once)
   migrations?: Record<string, boolean>;
+  // Pre-reset history kept for reference (not shown on the dashboard)
+  archive?: Record<string, unknown>;
 }
 
 export interface BookLevel {

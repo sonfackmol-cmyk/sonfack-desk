@@ -260,6 +260,68 @@ export class DeskEngine {
     } else {
       this.state.migrations = m;
     }
+    // Owner request 2026-12-22 23:24: fresh $100 demo wallet for the new PUMPYEAR strategy.
+    // Runs exactly once (persisted flag). Old history is archived, not deleted.
+    if (!m.freshWallet100_20261222) {
+      const now = Date.now();
+      const openPos = this.state.position;
+      const archive = { ...(this.state.archive ?? {}) };
+      archive.preReset20261222 = {
+        archivedAt: now,
+        cash: this.state.cash,
+        equity: this.equity(),
+        position: openPos ?? null,
+        trades: this.state.trades,
+        events: this.state.events,
+        flows: this.state.flows,
+        tags: this.state.tags,
+        entries: this.state.entries,
+        exits: this.state.exits,
+        realizedPnl: this.state.realizedPnl ?? 0,
+        totalFeesUsd: this.state.totalFeesUsd ?? 0,
+        dailyStartEquity: this.state.dailyStartEquity,
+        dailyRealizedPnl: this.state.dailyRealizedPnl ?? 0,
+        consecutiveLosses: this.state.consecutiveLosses ?? 0,
+        peakEquity: this.state.peakEquity,
+        maxDrawdownPct: this.state.maxDrawdownPct ?? 0,
+        emergencyMode: Boolean(this.state.emergencyMode),
+      };
+      this.state.archive = archive;
+      if (openPos) {
+        this.log(
+          "CHIEF",
+          "Fresh start: open " + openPos.symbol + " paper position cleared without a sale (archived in preReset20261222).",
+        );
+      }
+      this.state.position = null;
+      this.state.cash = START_EQUITY;
+      this.state.trades = [];
+      this.state.events = [];
+      this.state.tags = [];
+      this.state.flows = [
+        { ts: now, kind: "SEED", symbol: "USD", amountUsd: START_EQUITY, equity: START_EQUITY, note: "Demo account funded at $100.00" },
+      ];
+      this.state.entries = 0;
+      this.state.exits = 0;
+      this.state.realizedPnl = 0;
+      this.state.totalFeesUsd = 0;
+      this.state.peakEquity = START_EQUITY;
+      this.state.maxDrawdownPct = 0;
+      this.state.dailyDate = utcDateKey(now);
+      this.state.dailyStartEquity = START_EQUITY;
+      this.state.dailyRealizedPnl = 0;
+      this.state.consecutiveLosses = 0;
+      this.state.emergencyMode = false;
+      this.state.cooldownUntil = 0;
+      m.freshWallet100_20261222 = true;
+      // Make sure the earlier daily-counter reset never re-applies after this fresh start.
+      m.resetDaily20261222 = true;
+      this.state.migrations = m;
+      this.dirty = true;
+      this.log("CHIEF", "Nouveau portefeuille démo : 100 $ (demande du propriétaire)");
+      this.log("JOURNAL", "Nouveau portefeuille démo : 100 $ (demande du propriétaire). Historique précédent archivé.");
+      console.log("[migration] freshWallet100_20261222 applied; cash", this.state.cash, "cleared position:", openPos ? openPos.symbol : "none");
+    }
   }
 
   private rollDailyWindowIfNeeded(): void {
@@ -1425,6 +1487,7 @@ export class DeskEngine {
       executedIds: [...this.executedIds].slice(-200),
       cooldownUntil: this.state.cooldownUntil,
       migrations: this.state.migrations,
+      archive: this.state.archive,
     };
   }
 
