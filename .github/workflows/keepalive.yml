@@ -1,0 +1,24 @@
+name: Keep Sonfack Desk awake
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping health endpoint
+        run: |
+          for i in 1 2 3; do
+            if curl -fsS --max-time 90 https://sonfack-desk.onrender.com/api/health; then
+              echo
+              exit 0
+            fi
+            sleep 20
+          done
+          exit 1

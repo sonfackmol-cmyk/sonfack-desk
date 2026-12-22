@@ -1577,3 +1577,36 @@ html.layout-wide .start-equity { white-space: nowrap; }
   html.layout-wide .footer-strip { padding-top: 3px; }
   html.layout-wide .fstat label { margin-bottom: 0; }
 }
+
+/* Small landscape screens (e.g. 1024x640): compact side column and footer so nothing clips */
+@media (max-height: 700px) {
+  html.layout-wide .desk-root {
+    grid-template-rows: 34px 44px minmax(0, 1fr) 104px minmax(0, 150px) 66px;
+    grid-template-columns: minmax(0, 1fr) clamp(340px, 33vw, 380px);
+  }
+  html.layout-wide .wallet-equity { font-size: 30px; }
+  html.layout-wide .wallet-subgrid { margin-top: 3px; }
+  html.layout-wide .portfolio-card .card-head { margin-bottom: 3px; }
+  html.layout-wide .session-card { padding: 6px 12px 5px; }
+  html.layout-wide .footer-panel { padding: 3px 16px 3px; }
+  html.layout-wide .footer-tabs-row { padding-bottom: 2px; }
+  html.layout-wide .data-card { padding: 8px 12px 6px; }
+}
+@media (max-height: 700px) {
+  html.layout-wide .desk-root {
+    grid-template-rows: 34px 42px minmax(0, 1fr) 100px minmax(0, 138px) 68px;
+  }
+  html.layout-wide .top-metrics { grid-template-rows: minmax(0, 1.06fr) minmax(0, 1fr); }
+  html.layout-wide .wallet-col { justify-content: flex-start; gap: 2px; }
+  html.layout-wide .wallet-subgrid { margin-top: 2px; }
+  html.layout-wide .wallet-equity { font-size: 28px; }
+  html.layout-wide .session-kv-row { line-height: 1.15; }
+  html.layout-wide .footer-strip { padding-top: 2px; }
+  html.layout-wide .fstat label { margin-bottom: 0; line-height: 1.1; }
+  html.layout-wide .fstat strong { line-height: 1.15; }
+}
+@media (max-height: 700px) {
+  /* Progress bar duplicates the step text; hide it on very short screens to avoid clipping */
+  html.layout-wide .session-bar-track { display: none; }
+  html.layout-wide .session-foot { margin-top: 4px; }
+}
