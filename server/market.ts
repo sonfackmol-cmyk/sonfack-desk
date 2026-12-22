@@ -130,6 +130,61 @@ async function rpcAny(method: string, params: unknown[]): Promise<unknown> {
   }
 }
 
+
+type RpcBal = { accountIndex?: number; owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number | null } };
+type RpcTx = {
+  meta?: { preTokenBalances?: RpcBal[]; postTokenBalances?: RpcBal[]; err?: unknown; loadedAddresses?: { writable?: string[]; readonly?: string[] } };
+  transaction?: { message?: { accountKeys?: Array<string | { pubkey?: string }> } };
+};
+
+function txAccountKeys(tx: RpcTx): string[] {
+  const keys = (tx.transaction?.message?.accountKeys ?? []).map((k) => (typeof k === "string" ? k : k.pubkey ?? ""));
+  const loaded = tx.meta?.loadedAddresses;
+  if (loaded) keys.push(...(loaded.writable ?? []), ...(loaded.readonly ?? []));
+  return keys;
+}
+
+/**
+ * Pools whose vault token accounts are owned by a shared program authority (e.g. Raydium CPMM)
+ * cannot be decoded by "owner === pool". Find the pool's vault token accounts instead: the base
+ * and SOL token accounts that appear in (almost) every transaction of the pool.
+ */
+function discoverVaults(txs: Array<RpcTx | null>, baseMint: string): { base: string; quote: string } | null {
+  const baseCount = new Map<string, number>();
+  const quoteCount = new Map<string, number>();
+  let n = 0;
+  for (const tx of txs) {
+    if (!tx?.meta || tx.meta.err) continue;
+    n += 1;
+    const keys = txAccountKeys(tx);
+    const seen = new Set<string>();
+    for (const b of [...(tx.meta.preTokenBalances ?? []), ...(tx.meta.postTokenBalances ?? [])]) {
+      if (typeof b.accountIndex !== "number") continue;
+      const key = keys[b.accountIndex];
+      if (!key) continue;
+      if (b.mint === baseMint) seen.add("b:" + key);
+      else if (b.mint === SOL_MINT) seen.add("q:" + key);
+    }
+    for (const k of seen) {
+      const m = k[0] === "b" ? baseCount : quoteCount;
+      m.set(k.slice(2), (m.get(k.slice(2)) ?? 0) + 1);
+    }
+  }
+  const top = (m: Map<string, number>) => [...m.entries()].sort((a, b) => b[1] - a[1])[0];
+  const b = top(baseCount);
+  const q = top(quoteCount);
+  if (!b || !q || n < 2 || b[1] < Math.max(2, n * 0.5) || q[1] < Math.max(2, n * 0.5)) return null;
+  return { base: b[0], quote: q[0] };
+}
+
+function vaultAmount(tx: RpcTx, arr: RpcBal[] | undefined, vault: string, mint: string): number {
+  const keys = txAccountKeys(tx);
+  const row = (arr ?? []).find((b) => typeof b.accountIndex === "number" && keys[b.accountIndex] === vault && b.mint === mint);
+  if (row) return Number(row.uiTokenAmount?.uiAmount ?? 0);
+  // Token account absent from one side means zero balance on that side.
+  return 0;
+}
+
 export class MarketFeed {
   private cache = new Map<string, Candidate>();
   private lastUniverseAt = 0;
@@ -537,6 +592,8 @@ export class MarketFeed {
   private swapCache = new Map<string, { at: number; swaps: SwapPoint[] }>();
   private swapInFlight = new Map<string, Promise<SwapPoint[]>>();
 
+  private poolVaults = new Map<string, { base: string; quote: string } | null>();
+
   /** Real on-chain swaps of a pool, decoded from vault balance deltas (Solana RPC). Cached 40s. */
   async loadSwaps(pairAddress: string, baseMint: string, want = 150): Promise<SwapPoint[]> {
     const cached = this.swapCache.get(pairAddress);
@@ -547,35 +604,52 @@ export class MarketFeed {
       try {
         const sigs = ((await rpcAny("getSignaturesForAddress", [pairAddress, { limit: Math.min(400, want * 2) }])) ?? []) as Array<{ signature: string; blockTime?: number; err?: unknown }>;
         const ok = sigs.filter((s) => !s.err).slice(0, want);
-        type Bal = { owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number | null } };
-        const out: SwapPoint[] = [];
+        const fetched: Array<{ tx: RpcTx | null; blockTime?: number; signature: string }> = [];
         for (let i = 0; i < ok.length; i += 6) {
           const batch = ok.slice(i, i + 6);
           const txs = await Promise.all(
             batch.map((s) => rpcAny("getTransaction", [s.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 1 }]).catch(() => null)),
           );
-          txs.forEach((tx, j) => {
-            const meta = (tx as { meta?: { preTokenBalances?: Bal[]; postTokenBalances?: Bal[]; err?: unknown } } | null)?.meta;
-            if (!meta || meta.err) return;
-            const amount = (arr: Bal[] | undefined, mint: string) => {
+          txs.forEach((tx, j) => fetched.push({ tx: tx as RpcTx | null, blockTime: batch[j].blockTime, signature: batch[j].signature }));
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        const decode = (useVaults: boolean): SwapPoint[] => {
+          const vaults = useVaults ? this.poolVaults.get(pairAddress) : null;
+          if (useVaults && !vaults) return [];
+          const out: SwapPoint[] = [];
+          for (const f of fetched) {
+            const tx = f.tx;
+            const meta = tx?.meta;
+            if (!tx || !meta || meta.err) continue;
+            const byOwner = (arr: RpcBal[] | undefined, mint: string) => {
               const row = (arr ?? []).find((b) => b.owner === pairAddress && b.mint === mint);
               return row ? Number(row.uiTokenAmount?.uiAmount ?? 0) : NaN;
             };
-            const dBase = amount(meta.postTokenBalances, baseMint) - amount(meta.preTokenBalances, baseMint);
-            const dQuote = amount(meta.postTokenBalances, SOL_MINT) - amount(meta.preTokenBalances, SOL_MINT);
-            if (!Number.isFinite(dBase) || !Number.isFinite(dQuote) || Math.abs(dBase) <= 0 || Math.abs(dQuote) <= 0) return;
+            const dBase = vaults
+              ? vaultAmount(tx, meta.postTokenBalances, vaults.base, baseMint) - vaultAmount(tx, meta.preTokenBalances, vaults.base, baseMint)
+              : byOwner(meta.postTokenBalances, baseMint) - byOwner(meta.preTokenBalances, baseMint);
+            const dQuote = vaults
+              ? vaultAmount(tx, meta.postTokenBalances, vaults.quote, SOL_MINT) - vaultAmount(tx, meta.preTokenBalances, vaults.quote, SOL_MINT)
+              : byOwner(meta.postTokenBalances, SOL_MINT) - byOwner(meta.preTokenBalances, SOL_MINT);
+            if (!Number.isFinite(dBase) || !Number.isFinite(dQuote) || Math.abs(dBase) <= 0 || Math.abs(dQuote) <= 0) continue;
             out.push({
-              t: (batch[j].blockTime ?? Math.floor(Date.now() / 1000)) * 1000,
+              t: (f.blockTime ?? Math.floor(Date.now() / 1000)) * 1000,
               side: dBase < 0 ? "buy" : "sell",
               priceSol: Math.abs(dQuote) / Math.abs(dBase),
               baseAmount: Math.abs(dBase),
               quoteAmount: Math.abs(dQuote),
-              tx: batch[j].signature,
+              tx: f.signature,
             });
-          });
-          await new Promise((r) => setTimeout(r, 120));
+          }
+          out.sort((a, b) => a.t - b.t);
+          return out;
+        };
+        let out = decode(Boolean(this.poolVaults.get(pairAddress)));
+        if (out.length === 0 && !this.poolVaults.has(pairAddress)) {
+          const vaults = discoverVaults(fetched.slice(0, 16).map((f) => f.tx), baseMint);
+          this.poolVaults.set(pairAddress, vaults);
+          if (vaults) out = decode(true);
         }
-        out.sort((a, b) => a.t - b.t);
         if (out.length > 0) {
           this.swapCache.set(pairAddress, { at: Date.now(), swaps: out });
           return out;
@@ -593,7 +667,6 @@ export class MarketFeed {
     }
   }
 
-  /** 1-minute candles built from real on-chain swaps (used when GeckoTerminal is rate limited). */
   async loadRpcCandles(pairAddress: string, baseMint: string, solUsd: number, tokenPriceUsd: number): Promise<OhlcvCandle[]> {
     const swaps = await this.loadSwaps(pairAddress, baseMint, 180);
     if (swaps.length < 2) return [];
