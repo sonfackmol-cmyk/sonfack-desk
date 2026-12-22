@@ -397,7 +397,7 @@ export class AgentChoreographer {
       },
       () => {
         const pt = pickCandle(0.42 + Math.random() * 0.24);
-        this.launch("CHIEF", pt.x, Math.max(cy + 50, pt.y - 48), pt.x, pt.y, pos ? "20% CAP" : "DISPATCH", "dispatch", now);
+        this.launch("CHIEF", pt.x, Math.max(cy + 50, pt.y - 48), pt.x, pt.y, pos ? "SCORE ≥85" : "DISPATCH", "dispatch", now);
       },
       () => {
         const pt = pickCandle(0.76 + Math.random() * 0.18);
@@ -429,14 +429,14 @@ export class AgentChoreographer {
           targetY,
           cx + chart.lastX,
           cy + chart.lastY,
-          pos?.trailPrice ? "TRAIL -18%" : "STOP -12%",
+          pos?.trailPrice ? "TRAIL STOP" : "EXIT A–F",
           "stop",
           now,
         );
       },
       () => {
         const pt = pickCandle(0.45 + Math.random() * 0.3);
-        this.launch("WHALE", pt.x, Math.max(cy + 52, pt.y - 38), pt.x, pt.y, liqTxt ? `LIQ ${liqTxt}` : "TOP 10 <18%", "cluster", now);
+        this.launch("WHALE", pt.x, Math.max(cy + 52, pt.y - 38), pt.x, pt.y, liqTxt ? `LIQ ${liqTxt}` : "WHALE FLOW", "cluster", now);
       },
       () => {
         this.launch(

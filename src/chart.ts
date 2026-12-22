@@ -320,13 +320,13 @@ export function drawMainChart(
     entryY = level(pos.entryPrice, "rgba(138, 184, 255, 0.72)", `ENTRY ${fmtPrice(pos.entryPrice)}`, "entry");
     if (entryY !== null) entryX = plotX + plotW * 0.45;
     if (!pos.halved && typeof markers.halfPrice === "number" && markers.halfPrice > 0) {
-      level(markers.halfPrice, "rgba(52, 245, 165, 0.8)", `TARGET +100% ${fmtPrice(markers.halfPrice)}`, "entry");
+      level(markers.halfPrice, "rgba(52, 245, 165, 0.8)", `TP1 ${fmtPrice(markers.halfPrice)}`, "entry");
     }
     const activeStop = pos.trailPrice ?? pos.stopPrice;
     stopY = level(
       activeStop,
       pos.trailPrice ? "rgba(184, 140, 255, 0.85)" : "rgba(244, 91, 120, 0.82)",
-      pos.trailPrice ? `TRAIL -18% ${fmtPrice(activeStop)}` : `STOP -12% ${fmtPrice(activeStop)}`,
+      pos.trailPrice ? `TRAIL ${fmtPrice(activeStop)}` : `SL ${fmtPrice(activeStop)}`,
       "stop",
     );
 

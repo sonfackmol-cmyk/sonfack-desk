@@ -107,9 +107,9 @@ app.innerHTML = `
           <span class="session-pill" id="sessionPill">BUY · CHECK</span>
         </div>
         <div class="session-kv" id="sessionKv">
-          <div class="session-kv-row"><span>Mint authority</span><strong class="run">Checking</strong></div>
-          <div class="session-kv-row"><span>Liquidity ≥15×</span><strong class="run">Checking</strong></div>
-          <div class="session-kv-row"><span>Top 10 &lt;18%</span><strong class="run">Pending</strong></div>
+          <div class="session-kv-row"><span>RUG security</span><strong class="run">Checking</strong></div>
+          <div class="session-kv-row"><span>SMC Sweep/MSS</span><strong class="run">Checking</strong></div>
+          <div class="session-kv-row"><span>RISK 0.5% / -2%</span><strong class="run">Pending</strong></div>
         </div>
         <div>
           <div class="session-bar-track"><div class="session-bar-fill" id="sessionBar"></div></div>
@@ -171,8 +171,8 @@ app.innerHTML = `
         <div class="position-hud hidden" id="positionHud">
           <div class="pos-chip pnl" id="posPnlChip">P&amp;L +$0.00</div>
           <div class="pos-chip entry" id="posEntryChip">ENTRY 0.000000</div>
-          <div class="pos-chip half" id="posHalfChip">AT +100% · SELL 50%</div>
-          <div class="pos-chip trail" id="posTrailChip">STOP -12% / TRAIL -18%</div>
+          <div class="pos-chip half" id="posHalfChip">TP1 · SELL 50%</div>
+          <div class="pos-chip trail" id="posTrailChip">STRUCTURAL SL / TRAIL</div>
         </div>
       </div>
     </section>
@@ -425,11 +425,11 @@ function renderFooterStrip(s: DeskSnapshot): void {
     }
   } else if (activeTab === "risk") {
     el.innerHTML = `
-      <div class="fstat"><label>Cap / Depth</label><strong>20% / ≥15×</strong></div>
-      <div class="fstat"><label>Top 10</label><strong>&lt;18%</strong></div>
-      <div class="fstat"><label>Hard stop</label><strong class="red">-12%</strong></div>
-      <div class="fstat"><label>At +100%</label><strong>Sell 50%</strong></div>
-      <div class="fstat"><label>Trail</label><strong class="red">Peak -18%</strong></div>
+      <div class="fstat"><label>Risk / Trade</label><strong>0.25–0.5%</strong></div>
+      <div class="fstat"><label>Daily Loss</label><strong class="red">Max 2%</strong></div>
+      <div class="fstat"><label>Max Pos / Loss</label><strong>1 / 3 streak</strong></div>
+      <div class="fstat"><label>SMC Score</label><strong>≥85 / 100</strong></div>
+      <div class="fstat"><label>Exit A–F</label><strong>SL / TP / MSS</strong></div>
       <div class="fstat"><label>Risk veto</label><strong class="${s.preflight.failed ? "red" : "mint"}">${s.preflight.failed ? "BLOCKED" : "ACTIVE"}</strong></div>
     `;
   } else if (activeTab === "history") {
@@ -481,7 +481,7 @@ function renderSnapshot(s: DeskSnapshot): void {
     );
   } else if (s.session.entries > prevEntries && s.position) {
     showToast(
-      `${s.position.symbol} LONG <span class="accent-mint">20% cap · SL -12%</span>`,
+      `${s.position.symbol} LONG <span class="accent-mint">SMC · 0.5% risk</span>`,
       `Entry ${fmtPrice(s.position.entryPrice)} · Equity ${fmtMoney(s.wallet.equity)}`,
       `entry-${s.session.entries}`,
     );
@@ -561,8 +561,8 @@ function renderSnapshot(s: DeskSnapshot): void {
     sessStep.textContent = fmtPrice(pos.trailPrice ?? pos.stopPrice);
     const pCls = pos.pnlUsd >= 0 ? "pass" : "fail";
     sessKv.innerHTML = `
-      <div class="session-kv-row"><span>Size cap</span><strong>20% (${fmtMoney(pos.costUsd)})</strong></div>
-      <div class="session-kv-row"><span>Half sold</span><strong>${pos.halved ? "Yes (+100%)" : "At +100%"}</strong></div>
+      <div class="session-kv-row"><span>Position size</span><strong>${fmtMoney(pos.costUsd)} (0.5% risk)</strong></div>
+      <div class="session-kv-row"><span>TP1 (50%)</span><strong>${pos.halved ? "Done (Trailing)" : fmtPrice(pos.halfPrice)}</strong></div>
       <div class="session-kv-row"><span>Trade P&amp;L</span><strong class="${pCls}">${fmtMoney(pos.pnlUsd, true)} (${pos.pnlPct >= 0 ? "+" : ""}${pos.pnlPct.toFixed(1)}%)</strong></div>
     `;
   } else {
@@ -585,9 +585,9 @@ function renderSnapshot(s: DeskSnapshot): void {
       sessStep.textContent = `${done + 1} / 4`;
     }
     sessKv.innerHTML = `
-      <div class="session-kv-row"><span>Mint authority</span><strong class="${a.cls}">${a.text}</strong></div>
-      <div class="session-kv-row"><span>Liquidity ≥15×</span><strong class="${l.cls}">${l.text}</strong></div>
-      <div class="session-kv-row"><span>Top 10 &lt;18%</span><strong class="${t.cls}">${t.text}</strong></div>
+      <div class="session-kv-row"><span>RUG security</span><strong class="${a.cls}">${a.text}</strong></div>
+      <div class="session-kv-row"><span>SMC Sweep/MSS</span><strong class="${l.cls}">${l.text}</strong></div>
+      <div class="session-kv-row"><span>RISK 0.5% / -2%</span><strong class="${t.cls}">${t.text}</strong></div>
     `;
   }
 
@@ -627,10 +627,10 @@ function renderSnapshot(s: DeskSnapshot): void {
     pnlChip.textContent = `P&L ${pos.symbol} ${fmtMoney(pos.pnlUsd, true)} (${pos.pnlPct >= 0 ? "+" : ""}${pos.pnlPct.toFixed(1)}%)`;
     pnlChip.classList.toggle("neg", pos.pnlUsd < 0);
     document.querySelector("#posEntryChip")!.textContent = `ENTRY ${fmtPrice(pos.entryPrice)}`;
-    document.querySelector("#posHalfChip")!.textContent = pos.halved ? "✓ 50% SOLD / +100%" : "TARGET +100% · SELL 50%";
+    document.querySelector("#posHalfChip")!.textContent = pos.halved ? "✓ TP1 50% SOLD · TRAIL" : "TP1 · " + fmtPrice(pos.halfPrice);
     document.querySelector("#posTrailChip")!.textContent = pos.trailPrice
-      ? `TRAIL -18% · ${fmtPrice(pos.trailPrice)}`
-      : `HARD STOP -12% · ${fmtPrice(pos.stopPrice)}`;
+      ? `TRAIL · ${fmtPrice(pos.trailPrice)}`
+      : `STRUCTURAL SL · ${fmtPrice(pos.stopPrice)}`;
   } else {
     posHud.classList.add("hidden");
     pfHud.classList.remove("hidden");

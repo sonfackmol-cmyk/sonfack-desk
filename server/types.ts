@@ -13,6 +13,55 @@ export type AgentId =
   | "SNIPER"
   | "DISPATCH";
 
+export type CoreAgentId =
+  | "CHIEF"
+  | "SCOUT"
+  | "RUG"
+  | "WHALE"
+  | "SNIPER"
+  | "RISK"
+  | "EXIT"
+  | "SHILL"
+  | "SIGNAL"
+  | "JOURNAL";
+
+export type AgentTaskState =
+  | "IDLE"
+  | "TASK_ASSIGNED"
+  | "LEAVING"
+  | "TRAVELLING"
+  | "ANALYZING"
+  | "REPORTING"
+  | "RETURNING"
+  | "WAITING"
+  | "ERROR";
+
+export type ChiefDecisionState =
+  | "WAITING"
+  | "ANALYZING"
+  | "OPPORTUNITY_DETECTED"
+  | "AWAITING_APPROVAL"
+  | "BUY_AUTHORIZED"
+  | "BUY_REJECTED"
+  | "POSITION_OPEN"
+  | "POSITION_MANAGEMENT"
+  | "EXIT_AUTHORIZED"
+  | "EMERGENCY_MODE";
+
+export type RugClassification =
+  | "SAFE-ELIGIBLE"
+  | "MODERATE-RISK"
+  | "HIGH-RISK"
+  | "CRITICAL-RISK"
+  | "UNKNOWN";
+
+export type SignalState =
+  | "BULLISH_SETUP"
+  | "BEARISH_SETUP"
+  | "WAIT"
+  | "INVALIDATED"
+  | "NO_SETUP";
+
 export type Phase =
   | "idle"
   | "scout"
@@ -53,7 +102,18 @@ export interface LogLine {
 export interface DeskEvent {
   id: string;
   ts: number;
-  type: "entry" | "veto" | "half_exit" | "stop_exit" | "trail_exit" | "scan" | "info";
+  type:
+    | "entry"
+    | "veto"
+    | "half_exit"
+    | "stop_exit"
+    | "trail_exit"
+    | "tp_exit"
+    | "mss_exit"
+    | "time_exit"
+    | "emergency_exit"
+    | "scan"
+    | "info";
   symbol: string;
   message: string;
   equity: number;
@@ -70,6 +130,9 @@ export interface TradeRecord {
   qty: number;
   pnlUsd: number;
   reason: string;
+  executionId?: string;
+  feesUsd?: number;
+  slippagePct?: number;
 }
 
 export interface FlowRecord {
@@ -99,6 +162,15 @@ export interface Position {
   trailPrice: number | null;
   openedAt: number;
   entryIndex: number;
+  // PUMPYEAR SMC metadata (optional for backwards-compat with restored legacy positions)
+  executionId?: string;
+  decisionId?: string;
+  entryFeeUsd?: number;
+  entrySlippagePct?: number;
+  targetPrice?: number;
+  initialRiskUsd?: number;
+  initialLiquidityUsd?: number;
+  strategy?: "smc-pumpyear" | "legacy-handoff";
 }
 
 export interface Candidate {
@@ -141,6 +213,19 @@ export interface Tag {
   ts: number;
 }
 
+export interface AgentTaskRecord {
+  agent: CoreAgentId;
+  taskId: string;
+  token: string;
+  market: string;
+  state: AgentTaskState;
+  result: string;
+  confidence: number;
+  processingMs: number;
+  ts: number;
+  error: string | null;
+}
+
 export interface PersistedState {
   startedAt: number;
   paused: boolean;
@@ -157,6 +242,18 @@ export interface PersistedState {
   tags: Tag[];
   stoppedSymbols: string[];
   recentSymbols: string[];
+  // PUMPYEAR risk & journal state (optional so existing Neon rows load seamlessly)
+  realizedPnl?: number;
+  totalFeesUsd?: number;
+  dailyDate?: string;
+  dailyStartEquity?: number;
+  dailyRealizedPnl?: number;
+  consecutiveLosses?: number;
+  peakEquity?: number;
+  maxDrawdownPct?: number;
+  emergencyMode?: boolean;
+  executedIds?: string[];
+  cooldownUntil?: number;
 }
 
 export interface BookLevel {

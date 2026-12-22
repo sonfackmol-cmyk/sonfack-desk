@@ -61,7 +61,7 @@ export function defaultState(now = Date.now()): PersistedState {
       {
         ts: now,
         agent: "CHIEF",
-        action: "Desk online. $100.00 paper wallet armed. Live Solana feeds only. Rules 01-03 locked.",
+        action: "Desk online. $100.00 paper wallet armed. PUMPYEAR SMC 10-agent strategy active.",
       },
     ],
     events: [],
