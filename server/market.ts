@@ -10,6 +10,7 @@ const GECKO_NEW = "https://api.geckoterminal.com/api/v2/networks/solana/new_pool
 const GECKO_POOL = "https://api.geckoterminal.com/api/v2/networks/solana/pools/";
 const RUGCHECK = "https://api.rugcheck.xyz/v1/tokens/";
 const SOL_RPC = "https://api.mainnet-beta.solana.com";
+const SOL_RPC_FALLBACK = "https://solana-rpc.publicnode.com";
 export interface OhlcvCandle {
   t: number;
   o: number;
@@ -102,6 +103,31 @@ async function rpc(method: string, params: unknown[]): Promise<unknown> {
   const parsed = body as { result?: unknown; error?: { message?: string } };
   if (parsed.error) throw new FeedError(parsed.error.message ?? "rpc error");
   return parsed.result;
+}
+
+
+interface SwapPoint { t: number; side: "buy" | "sell"; priceSol: number; baseAmount: number; quoteAmount: number; tx: string }
+
+async function rpcAt(url: string, method: string, params: unknown[]): Promise<unknown> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(url, { method: "POST", signal: ctrl.signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    if (!res.ok) throw new FeedError("HTTP " + res.status + " from " + url, res.status, res.status === 429);
+    const parsed = (await res.json()) as { result?: unknown; error?: { message?: string } };
+    if (parsed.error) throw new FeedError(parsed.error.message ?? "rpc error");
+    return parsed.result;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function rpcAny(method: string, params: unknown[]): Promise<unknown> {
+  try {
+    return await rpcAt(SOL_RPC_FALLBACK, method, params);
+  } catch {
+    return await rpcAt(SOL_RPC, method, params);
+  }
 }
 
 export class MarketFeed {
@@ -397,7 +423,8 @@ export class MarketFeed {
     }
     if (trades.length === 0) {
       try {
-        trades = await this.loadRpcTrades(pairAddress, baseMint, tokenPriceUsd);
+        trades = await this.rpcTrades(pairAddress, baseMint, this.poolReserves.get(pairAddress)?.solUsd ?? 0, tokenPriceUsd);
+        if (trades.length === 0) trades = await this.loadRpcTrades(pairAddress, baseMint, tokenPriceUsd);
         if (trades.length > 0) source = "solana-rpc";
       } catch {
         // keep previous cache
@@ -507,6 +534,115 @@ export class MarketFeed {
     return cached ?? null;
   }
 
+  private swapCache = new Map<string, { at: number; swaps: SwapPoint[] }>();
+  private swapInFlight = new Map<string, Promise<SwapPoint[]>>();
+
+  /** Real on-chain swaps of a pool, decoded from vault balance deltas (Solana RPC). Cached 40s. */
+  async loadSwaps(pairAddress: string, baseMint: string, want = 150): Promise<SwapPoint[]> {
+    const cached = this.swapCache.get(pairAddress);
+    if (cached && Date.now() - cached.at < 40_000) return cached.swaps;
+    const inflight = this.swapInFlight.get(pairAddress);
+    if (inflight) return inflight;
+    const job = (async () => {
+      try {
+        const sigs = ((await rpcAny("getSignaturesForAddress", [pairAddress, { limit: Math.min(400, want * 2) }])) ?? []) as Array<{ signature: string; blockTime?: number; err?: unknown }>;
+        const ok = sigs.filter((s) => !s.err).slice(0, want);
+        type Bal = { owner?: string; mint?: string; uiTokenAmount?: { uiAmount?: number | null } };
+        const out: SwapPoint[] = [];
+        for (let i = 0; i < ok.length; i += 6) {
+          const batch = ok.slice(i, i + 6);
+          const txs = await Promise.all(
+            batch.map((s) => rpcAny("getTransaction", [s.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 1 }]).catch(() => null)),
+          );
+          txs.forEach((tx, j) => {
+            const meta = (tx as { meta?: { preTokenBalances?: Bal[]; postTokenBalances?: Bal[]; err?: unknown } } | null)?.meta;
+            if (!meta || meta.err) return;
+            const amount = (arr: Bal[] | undefined, mint: string) => {
+              const row = (arr ?? []).find((b) => b.owner === pairAddress && b.mint === mint);
+              return row ? Number(row.uiTokenAmount?.uiAmount ?? 0) : NaN;
+            };
+            const dBase = amount(meta.postTokenBalances, baseMint) - amount(meta.preTokenBalances, baseMint);
+            const dQuote = amount(meta.postTokenBalances, SOL_MINT) - amount(meta.preTokenBalances, SOL_MINT);
+            if (!Number.isFinite(dBase) || !Number.isFinite(dQuote) || Math.abs(dBase) <= 0 || Math.abs(dQuote) <= 0) return;
+            out.push({
+              t: (batch[j].blockTime ?? Math.floor(Date.now() / 1000)) * 1000,
+              side: dBase < 0 ? "buy" : "sell",
+              priceSol: Math.abs(dQuote) / Math.abs(dBase),
+              baseAmount: Math.abs(dBase),
+              quoteAmount: Math.abs(dQuote),
+              tx: batch[j].signature,
+            });
+          });
+          await new Promise((r) => setTimeout(r, 120));
+        }
+        out.sort((a, b) => a.t - b.t);
+        if (out.length > 0) {
+          this.swapCache.set(pairAddress, { at: Date.now(), swaps: out });
+          return out;
+        }
+      } catch {
+        // fall back to cached swaps
+      }
+      return cached?.swaps ?? [];
+    })();
+    this.swapInFlight.set(pairAddress, job);
+    try {
+      return await job;
+    } finally {
+      this.swapInFlight.delete(pairAddress);
+    }
+  }
+
+  /** 1-minute candles built from real on-chain swaps (used when GeckoTerminal is rate limited). */
+  async loadRpcCandles(pairAddress: string, baseMint: string, solUsd: number, tokenPriceUsd: number): Promise<OhlcvCandle[]> {
+    const swaps = await this.loadSwaps(pairAddress, baseMint, 180);
+    if (swaps.length < 2) return [];
+    let factor = solUsd > 0 ? solUsd : tokenPriceUsd > 0 ? tokenPriceUsd / swaps[swaps.length - 1].priceSol : 0;
+    const spanMin = (swaps[swaps.length - 1].t - swaps[0].t) / 60_000;
+    void spanMin;
+    if (!(factor > 0)) return [];
+    const byMinute = new Map<number, SwapPoint[]>();
+    for (const s of swaps) {
+      const minute = Math.floor(s.t / 60_000) * 60_000;
+      const list = byMinute.get(minute) ?? [];
+      list.push(s);
+      byMinute.set(minute, list);
+    }
+    const minutes = [...byMinute.keys()].sort((a, b) => a - b);
+    const out: OhlcvCandle[] = [];
+    for (const minute of minutes) {
+      const list = byMinute.get(minute)!;
+      const prices = list.map((s) => s.priceSol * factor);
+      const o = out.length ? out[out.length - 1].c : prices[0];
+      out.push({ t: minute, o, h: Math.max(o, ...prices), l: Math.min(o, ...prices), c: prices[prices.length - 1], v: list.reduce((sum, s) => sum + s.quoteAmount * (solUsd || factor), 0) });
+    }
+    if (out.length >= 30 || swaps.length < 8) return out.slice(-60);
+    const buckets = Math.min(54, Math.max(out.length, Math.floor(swaps.length / 2)));
+    const fine: OhlcvCandle[] = [];
+    for (let i = 0; i < buckets; i += 1) {
+      const start = Math.floor((i * swaps.length) / buckets);
+      const end = Math.max(start + 1, Math.floor(((i + 1) * swaps.length) / buckets));
+      const slice = swaps.slice(start, end);
+      const prices = slice.map((s) => s.priceSol * factor);
+      const o = fine.length ? fine[fine.length - 1].c : prices[0];
+      fine.push({ t: slice[0].t, o, h: Math.max(o, ...prices), l: Math.min(o, ...prices), c: prices[prices.length - 1], v: slice.reduce((sum, s) => sum + s.quoteAmount, 0) * (solUsd || factor) });
+    }
+    return fine.length > out.length ? fine : out.slice(-60);
+  }
+
+  async rpcTrades(pairAddress: string, baseMint: string, solUsd: number, tokenPriceUsd: number): Promise<MarketTrade[]> {
+    const swaps = await this.loadSwaps(pairAddress, baseMint, 60);
+    return swaps
+      .map((s) => ({
+        ts: s.t,
+        side: s.side,
+        price: solUsd > 0 ? s.priceSol * solUsd : tokenPriceUsd > 0 ? tokenPriceUsd * (s.priceSol / swaps[swaps.length - 1].priceSol) : 0,
+        sizeUsd: solUsd > 0 ? s.quoteAmount * solUsd : s.baseAmount * tokenPriceUsd,
+        tx: s.tx,
+      }))
+      .filter((t) => t.price > 0 && t.sizeUsd > 0)
+      .sort((a, b) => b.ts - a.ts);
+  }
   async loadRisk(candidate: Candidate): Promise<Candidate> {
     const next = { ...candidate };
     try {

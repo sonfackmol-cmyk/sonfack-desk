@@ -363,6 +363,11 @@ export class DeskEngine {
         const tradeCandles = await this.market.loadTradeCandles(pair);
         if (tradeCandles.length > candles.length) candles = tradeCandles;
       }
+      if (candles.length < 20) {
+        const solUsd = this.reservesPair === pair ? this.reserves?.solUsd ?? 0 : 0;
+        const rpcCandles = await this.market.loadRpcCandles(pair, candidate.address, solUsd, candidate.priceUsd);
+        if (rpcCandles.length > candles.length) candles = rpcCandles;
+      }
       if (this.candidate?.pairAddress !== pair) return;
       if (candles.length > 0) {
         this.chartCandles = candles.map((c) => ({ ...c }));
