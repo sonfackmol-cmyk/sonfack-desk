@@ -254,6 +254,8 @@ export interface PersistedState {
   emergencyMode?: boolean;
   executedIds?: string[];
   cooldownUntil?: number;
+  // One-shot boot migrations already applied (persisted so each runs exactly once)
+  migrations?: Record<string, boolean>;
 }
 
 export interface BookLevel {

@@ -132,6 +132,7 @@ export class DeskEngine {
     const saved = await this.store.load();
     this.state = saved ?? defaultState();
     this.initRiskFields();
+    this.applyOneShotMigrations();
     if (saved) {
       console.log(
         "[persist] Restored state from " +
@@ -236,6 +237,29 @@ export class DeskEngine {
     if (typeof this.state.emergencyMode !== "boolean") this.state.emergencyMode = false;
     if (typeof this.state.cooldownUntil !== "number") this.state.cooldownUntil = 0;
     this.executedIds = new Set(this.state.executedIds ?? []);
+  }
+
+  /** Owner-approved 2026-12-22: reset today's daily-loss counter after the legacy position
+   *  (old strategy) was closed at -2.61% and tripped the 2% daily emergency halt.
+   *  Runs exactly once: the flag is persisted with the state. Wallet, positions,
+   *  trade history and journal are left untouched. */
+  private applyOneShotMigrations(): void {
+    const m = { ...(this.state.migrations ?? {}) };
+    if (!m.resetDaily20261222) {
+      const eq = this.equity();
+      this.state.dailyDate = utcDateKey();
+      this.state.dailyStartEquity = eq;
+      this.state.dailyRealizedPnl = 0;
+      this.state.consecutiveLosses = 0;
+      this.state.emergencyMode = false;
+      m.resetDaily20261222 = true;
+      this.state.migrations = m;
+      this.dirty = true;
+      this.log("RISK", "Daily loss counter reset (one-time, owner request). New daily base $" + eq.toFixed(2) + "; emergency halt cleared.");
+      console.log("[migration] resetDaily20261222 applied; daily base", eq.toFixed(4));
+    } else {
+      this.state.migrations = m;
+    }
   }
 
   private rollDailyWindowIfNeeded(): void {
@@ -1400,6 +1424,7 @@ export class DeskEngine {
       emergencyMode: this.state.emergencyMode,
       executedIds: [...this.executedIds].slice(-200),
       cooldownUntil: this.state.cooldownUntil,
+      migrations: this.state.migrations,
     };
   }
 
