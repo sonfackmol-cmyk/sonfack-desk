@@ -1462,3 +1462,118 @@ body {
 .fstat strong.mint { color: var(--mint); }
 .fstat strong.red { color: var(--red); }
 .fstat strong.orange { color: var(--orange); }
+
+/* ── WIDE / LANDSCAPE DESKTOP LAYOUT ─────────────────────────────────────────
+   Enabled by JS (html.layout-wide) when the viewport is landscape and wide.
+   The fixed 1080x1350 portrait frame is kept unchanged for phones. */
+html.layout-wide .desk-root {
+  width: 100vw;
+  height: 100vh;
+  height: 100dvh;
+  min-width: 0;
+  min-height: 0;
+  transform: none !important;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 8px 10px 10px;
+  gap: 8px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(330px, 26vw, 470px);
+  grid-template-rows: 40px 52px minmax(0, 1fr) clamp(128px, 17vh, 170px) clamp(168px, 23vh, 250px) 92px;
+  grid-template-areas:
+    "top top"
+    "pairs pairs"
+    "chart side"
+    "desk side"
+    "bottom bottom"
+    "footer footer";
+}
+html.layout-wide #agentCanvas {
+  width: 100%;
+  height: 100%;
+}
+html.layout-wide .topbar { grid-area: top; height: auto; }
+html.layout-wide .pair-strip { grid-area: pairs; height: auto; }
+html.layout-wide .chart-panel { grid-area: chart; height: auto; min-height: 0; }
+html.layout-wide .agent-desk { grid-area: desk; height: auto; min-height: 0; }
+html.layout-wide .bottom-row { grid-area: bottom; height: auto; min-height: 0; }
+html.layout-wide .footer-panel { grid-area: footer; height: auto; flex: none; }
+html.layout-wide .top-metrics {
+  grid-area: side;
+  height: auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1.08fr) minmax(0, 1fr);
+  gap: 8px;
+}
+html.layout-wide .portfolio-card,
+html.layout-wide .session-card { min-height: 0; }
+html.layout-wide .portfolio-body { grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr); }
+html.layout-wide .wallet-equity { font-size: clamp(28px, 2.4vw, 42px); }
+html.layout-wide .chart-body { flex: 1; min-height: 0; }
+
+/* Readable text on desktop (>= 12px for body/secondary text) */
+html.layout-wide .pair-status,
+html.layout-wide .ctrl-btn,
+html.layout-wide .session-pill,
+html.layout-wide .pf-kicker,
+html.layout-wide .inline-badge { font-size: 12px; }
+html.layout-wide .pipe-step,
+html.layout-wide .slot-label { font-size: 12.5px; }
+
+/* Desktop: compact right column at narrower / shorter landscape screens */
+html.layout-wide .start-equity { white-space: nowrap; }
+@media (max-width: 1720px) {
+  html.layout-wide .desk-root { grid-template-columns: minmax(0, 1fr) clamp(370px, 29vw, 440px); }
+  html.layout-wide .card-head-left { gap: 8px; }
+  html.layout-wide .session-range { display: none; }
+  html.layout-wide .port-status-track { gap: 6px; padding-right: 8px; }
+}
+@media (max-height: 860px) {
+  html.layout-wide .desk-root {
+    padding: 6px 10px 6px;
+    gap: 6px;
+    grid-template-rows: 36px 48px minmax(0, 1fr) clamp(118px, 16vh, 150px) clamp(160px, 22.5vh, 200px) 74px;
+  }
+  html.layout-wide .top-metrics { gap: 6px; }
+  html.layout-wide .portfolio-card { padding: 8px 14px 6px; }
+  html.layout-wide .session-card { padding: 8px 14px 8px; }
+  html.layout-wide .session-card .card-head { margin-bottom: 2px !important; }
+  html.layout-wide .session-counts { padding-bottom: 5px; }
+  html.layout-wide .session-kv { gap: 3px; margin-top: 4px; }
+  html.layout-wide .session-bar-track { margin-top: 6px; }
+  html.layout-wide .footer-panel { padding: 6px 16px 6px; }
+  html.layout-wide .footer-tabs-row { padding-bottom: 4px; }
+}
+
+/* Right column too narrow for the full Portfolio header: drop the progress dots */
+@media (max-width: 1720px) {
+  html.layout-wide .port-dots { display: none; }
+}
+@media (max-width: 1180px) {
+  html.layout-wide .start-equity { display: none; }
+}
+/* Short landscape screens: tighten Session card and footer so nothing is clipped */
+@media (max-height: 860px) {
+  html.layout-wide .session-kv-row { font-size: 12.5px; line-height: 1.25; }
+  html.layout-wide .session-pair-row { margin-top: 3px; }
+  html.layout-wide .footer-strip { padding-top: 4px; }
+}
+@media (max-height: 760px) {
+  html.layout-wide .desk-root {
+    grid-template-rows: 34px 44px minmax(0, 1fr) 112px minmax(0, 150px) 70px;
+  }
+  html.layout-wide .session-card { padding: 6px 12px 6px; }
+  html.layout-wide .session-counts { padding-bottom: 3px; }
+  html.layout-wide .session-kv { gap: 2px; }
+  html.layout-wide .session-bar-track { margin-top: 4px; }
+  html.layout-wide .session-foot { margin-top: 3px; }
+  html.layout-wide .portfolio-card { padding: 6px 12px 5px; }
+}
+@media (max-height: 760px) {
+  html.layout-wide .footer-panel { padding: 4px 16px 4px; }
+  html.layout-wide .footer-tabs-row { padding-bottom: 3px; }
+  html.layout-wide .footer-strip { padding-top: 3px; }
+  html.layout-wide .fstat label { margin-bottom: 0; }
+}

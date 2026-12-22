@@ -1,4 +1,4 @@
-const CACHE = "sonfack-desk-v4";
+const CACHE = "sonfack-desk-v5";
 const SHELL = ["/", "/index.html", "/manifest.webmanifest", "/icons/icon.svg", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {

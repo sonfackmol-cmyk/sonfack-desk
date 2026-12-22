@@ -269,16 +269,30 @@ let lastTradeTx = "";
 let toastTimer: number | null = null;
 let lastToastKey = "";
 
-// Responsive viewport scaling: keeps exact 1080x1350 geometry so agent arcs never drift
+// Responsive layout:
+// - Phones (portrait): fixed 1080x1350 reference frame scaled to fit (unchanged).
+// - Wide / landscape screens: fluid desktop grid that fills the whole window.
+const wideQuery = window.matchMedia("(orientation: landscape) and (min-width: 960px) and (min-height: 500px)");
+function isWideLayout(): boolean {
+  return wideQuery.matches;
+}
 function fitViewport(): void {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
+  if (isWideLayout()) {
+    document.documentElement.classList.add("layout-wide");
+    deskRoot.style.transform = "none";
+    return;
+  }
+  document.documentElement.classList.remove("layout-wide");
   const pad = vw < 640 ? 4 : 16;
   const scale = Math.min((vw - pad) / 1080, (vh - pad) / 1350);
   deskRoot.style.transform = `scale(${Math.max(0.25, scale).toFixed(4)})`;
 }
 fitViewport();
 window.addEventListener("resize", fitViewport);
+window.addEventListener("orientationchange", fitViewport);
+wideQuery.addEventListener("change", fitViewport);
 
 function fmtMoney(n: number, signed = false): string {
   if (!Number.isFinite(n)) return "$0.00";
@@ -758,8 +772,10 @@ function renderSnapshot(s: DeskSnapshot): void {
 // Compute exact unscaled 1080x1350 anchor coordinates inside #deskRoot
 function computeAnchors(): StageAnchors {
   const rootRect = deskRoot.getBoundingClientRect();
-  const sx = 1080 / Math.max(1, rootRect.width);
-  const sy = 1350 / Math.max(1, rootRect.height);
+  // Map screen pixels back to the root's own CSS pixels (handles the portrait scale transform
+  // and the fluid desktop layout alike).
+  const sx = deskRoot.offsetWidth / Math.max(1, rootRect.width);
+  const sy = deskRoot.offsetHeight / Math.max(1, rootRect.height);
 
   const rel = (el: Element) => {
     const r = el.getBoundingClientRect();
@@ -831,8 +847,25 @@ installBtn.addEventListener("click", async () => {
 });
 
 if ("serviceWorker" in navigator) {
+  // Reload once when a new service worker takes control so installed PWAs / open tabs
+  // pick up the new version immediately.
+  const hadController = Boolean(navigator.serviceWorker.controller);
+  let reloading = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController || reloading) return;
+    reloading = true;
+    window.location.reload();
+  });
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+    navigator.serviceWorker
+      .register("/sw.js")
+      .then((reg) => {
+        void reg.update().catch(() => undefined);
+        document.addEventListener("visibilitychange", () => {
+          if (document.visibilityState === "visible") void reg.update().catch(() => undefined);
+        });
+      })
+      .catch(() => undefined);
   });
 }
 

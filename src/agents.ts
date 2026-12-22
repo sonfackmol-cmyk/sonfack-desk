@@ -481,8 +481,9 @@ export class AgentChoreographer {
     now: number,
   ): void {
     const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
-    const w = 1080;
-    const h = 1350;
+    // Canvas covers the whole dashboard: 1080x1350 on phones, the full window on desktop.
+    const w = canvas.clientWidth || 1080;
+    const h = canvas.clientHeight || 1350;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
@@ -808,7 +809,7 @@ export class AgentChoreographer {
     const tw = ctx.measureText(text).width;
     const bw = tw + 26;
     const bh = 24;
-    const bx = Math.max(16, Math.min(1080 - bw - 16, st.x - bw / 2));
+    const bx = Math.max(16, Math.min((ctx.canvas.clientWidth || 1080) - bw - 16, st.x - bw / 2));
     const by = st.y + 40;
 
     ctx.fillStyle = "rgba(13, 18, 36, 0.92)";
