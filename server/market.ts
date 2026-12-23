@@ -1064,6 +1064,55 @@ export class MarketFeed {
   private samplerTimer: ReturnType<typeof setInterval> | null = null;
   samplerDebug = { polls: 0, lastAt: 0, lastError: "", tracked: 0, errors: 0 };
 
+  /** Background warmer: keeps fresh RPC 1m candles cached for the top active pairs, so API calls read cache. */
+  private warmerTimer: ReturnType<typeof setInterval> | null = null;
+  private warmerBusy = false;
+  warmerDebug = { runs: 0, lastAt: 0, warmed: 0, lastMs: 0 };
+
+  startCandleWarmer(): void {
+    if (this.warmerTimer) return;
+    setTimeout(() => void this.warmCandles(), 8000).unref();
+    this.warmerTimer = setInterval(() => void this.warmCandles(), 45_000);
+    this.warmerTimer.unref();
+  }
+
+  private async warmCandles(): Promise<void> {
+    if (this.warmerBusy) return;
+    this.warmerBusy = true;
+    const t0 = Date.now();
+    let warmed = 0;
+    try {
+      const targets = [...this.cache.values()]
+        .filter((c) => c.priceUsd > 0 && c.liquidityUsd >= 15_000 && c.volumeH1 >= 5_000)
+        .sort((a, b) => b.volumeH1 - a.volumeH1)
+        .slice(0, 14);
+      const deadline = t0 + 120_000;
+      for (let i = 0; i < targets.length && Date.now() < deadline; i += 2) {
+        const chunk = targets.slice(i, i + 2);
+        const res = await Promise.all(
+          chunk.map((c) =>
+            Promise.race([
+              this.loadRpcMinuteCandles(c.pairAddress, c.address, c.priceUsd).catch(() => []),
+              new Promise<OhlcvCandle[]>((r) => setTimeout(() => r([]), 40_000).unref()),
+            ]),
+          ),
+        );
+        warmed += res.filter((r) => r.length > 0).length;
+      }
+    } finally {
+      this.warmerBusy = false;
+      this.warmerDebug.runs += 1;
+      this.warmerDebug.lastAt = Date.now();
+      this.warmerDebug.warmed = warmed;
+      this.warmerDebug.lastMs = Date.now() - t0;
+    }
+  }
+
+  rpcMinuteCached(pairAddress: string): OhlcvCandle[] {
+    const c = this.rpcMinuteCache.get(pairAddress);
+    return c && Date.now() - c.at < 180_000 ? c.candles : [];
+  }
+
   startPriceSampler(): void {
     if (this.samplerTimer) return;
     const run = () => void this.samplePrices();

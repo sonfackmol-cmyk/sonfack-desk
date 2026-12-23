@@ -219,6 +219,7 @@ export class DeskEngine {
 
     await this.market.refreshUniverse(true);
     this.market.startPriceSampler();
+    this.market.startCandleWarmer();
     this.tickTimer = setInterval(() => {
       void this.tick();
     }, TICK_MS);
@@ -1796,8 +1797,12 @@ export class DeskEngine {
             fetchedAt = this.market.ohlcvFetchedAt(c.pairAddress);
           }
         }
-        if (cs.length < 20 && deadline - Date.now() > 1500) {
-          const rc = (await withTimeout(this.market.loadRpcMinuteCandles(c.pairAddress, c.address, c.priceUsd).catch(() => []), deadline - Date.now())) ?? [];
+        if (cs.length < 20) {
+          let rc = this.market.rpcMinuteCached(c.pairAddress);
+          if (rc.length < 20 && deadline - Date.now() > 1500) {
+            const fresh = (await withTimeout(this.market.loadRpcMinuteCandles(c.pairAddress, c.address, c.priceUsd).catch(() => []), Math.min(12_000, deadline - Date.now()))) ?? [];
+            if (fresh.length > rc.length) rc = fresh;
+          }
           if (rc.length > cs.length) {
             cs = rc;
             src = "solana-rpc";
