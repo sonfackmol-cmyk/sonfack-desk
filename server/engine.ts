@@ -218,6 +218,7 @@ export class DeskEngine {
     }
 
     await this.market.refreshUniverse(true);
+    this.market.startPriceSampler();
     this.tickTimer = setInterval(() => {
       void this.tick();
     }, TICK_MS);
@@ -1736,7 +1737,11 @@ export class DeskEngine {
   async grokMarket(opts: { candles?: boolean; risk?: boolean; limit?: number } = {}): Promise<Record<string, unknown>> {
     await this.market.refreshUniverse();
     const limit = Math.max(1, Math.min(60, opts.limit ?? 40));
-    const list = this.market.list().filter((c) => c.priceUsd > 0).slice(0, limit);
+    // Rank: active liquid pairs first (liq >= $15k, by 1h volume), then the rest by liquidity.
+    const all = this.market.list().filter((c) => c.priceUsd > 0);
+    const activeRank = all.filter((c) => c.liquidityUsd >= 15_000).sort((a, b) => b.volumeH1 - a.volumeH1);
+    const activeSet = new Set(activeRank.map((c) => c.pairAddress));
+    const list = [...activeRank, ...all.filter((c) => !activeSet.has(c.pairAddress))].slice(0, limit);
     const extras = await dexExtras(list.map((c) => c.pairAddress));
     const withCandles = opts.candles !== false;
     const withRisk = opts.risk !== false;
@@ -1772,25 +1777,57 @@ export class DeskEngine {
     }
     const candleMap = new Map<string, number[]>();
     const candleAgeMap = new Map<string, number | null>();
+    const candleSrcMap = new Map<string, string>();
     if (withCandles) {
-      // Fetch fresh 1m candles (max 3 min stale) for open position + top active liquid pairs, time-boxed to ~14 s.
-      const deadline = Date.now() + 14_000;
+      // Fresh 1m candles (< 3 min old): GeckoTerminal when it answers, otherwise real on-chain swaps via Solana RPC.
+      const deadline = Date.now() + 25_000;
       const withTimeout = <T,>(pr: Promise<T>, ms: number): Promise<T | null> =>
         Promise.race([pr, new Promise<null>((res) => setTimeout(() => res(null), Math.max(0, ms)).unref())]);
-      const targets = priorityPairs.slice(0, Math.min(5, Math.max(3, activeByVol.length + (posPair ? 1 : 0))));
-      for (const c of targets) {
-        const remaining = deadline - Date.now();
-        if (remaining < 1000) break;
-        let cs = (await withTimeout(this.market.loadOhlcvCandles(c.pairAddress, 180_000).catch(() => []), remaining)) ?? [];
-        if (cs.length < 5 && deadline - Date.now() >= 2500) {
-          const tc = (await withTimeout(this.market.loadTradeCandles(c.pairAddress).catch(() => []), deadline - Date.now())) ?? [];
-          if (tc.length > cs.length) cs = tc;
+      const targets = priorityPairs.filter((c) => c.liquidityUsd > 0).slice(0, 12);
+      const geckoOkRecently = this.market.geckoHealthy();
+      const one = async (c: Candidate) => {
+        let cs: OhlcvCandle[] = [];
+        let src = "";
+        let fetchedAt: number | null = null;
+        if (geckoOkRecently && deadline - Date.now() > 3000) {
+          cs = (await withTimeout(this.market.loadOhlcvCandles(c.pairAddress, 180_000).catch(() => []), 5000)) ?? [];
+          if (cs.length > 0) {
+            src = "geckoterminal";
+            fetchedAt = this.market.ohlcvFetchedAt(c.pairAddress);
+          }
+        }
+        if (cs.length < 20 && deadline - Date.now() > 1500) {
+          const rc = (await withTimeout(this.market.loadRpcMinuteCandles(c.pairAddress, c.address, c.priceUsd).catch(() => []), deadline - Date.now())) ?? [];
+          if (rc.length > cs.length) {
+            cs = rc;
+            src = "solana-rpc";
+            fetchedAt = this.market.rpcMinuteFetchedAt(c.pairAddress);
+          }
+        }
+        // Merge forward-sampled DexScreener prices (real) for minutes after the historical series ends.
+        const samp = this.market.sampledCandles(c.pairAddress).candles;
+        if (samp.length > 0) {
+          if (cs.length === 0) {
+            cs = samp;
+            src = "dexscreener-sampled";
+            fetchedAt = this.market.samplerDebug.lastAt || null;
+          } else {
+            const lastT = cs[cs.length - 1].t;
+            const extra = samp.filter((k) => k.t > lastT);
+            if (extra.length > 0) cs = [...cs, ...extra];
+          }
         }
         if (cs.length > 0) {
+          // Drop if the newest candle is older than 3 minutes.
+          const newest = cs[cs.length - 1].t;
+          if (Date.now() - newest > 180_000 + 60_000) return;
           candleMap.set(c.pairAddress, cs.slice(-30).map((k) => k.c));
-          const fetchedAt = this.market.ohlcvFetchedAt(c.pairAddress);
+          candleSrcMap.set(c.pairAddress, src);
           candleAgeMap.set(c.pairAddress, fetchedAt != null ? Math.max(0, Math.round((Date.now() - fetchedAt) / 1000)) : null);
         }
+      };
+      for (let i = 0; i < targets.length && deadline - Date.now() > 1500; i += 4) {
+        await Promise.all(targets.slice(i, i + 4).map((c) => one(c)));
       }
     }
     const pairs = list.map((c) => {
@@ -1828,6 +1865,7 @@ export class DeskEngine {
         },
         candles1m: closes && closes.length ? closes : null,
         candlesAgeSec: closes && closes.length ? candlesAgeSec : null,
+        candlesSource: closes && closes.length ? candleSrcMap.get(c.pairAddress) ?? null : null,
         updatedAt: c.updatedAt,
       };
     });

@@ -189,6 +189,8 @@ export class MarketFeed {
   private cache = new Map<string, Candidate>();
   private lastUniverseAt = 0;
   private lastGeckoUniverseAt = 0;
+  geckoDebug = { lastStatus: null as number | string | null, lastAt: 0, lastError: "", ok: 0, failed: 0, skippedCooling: 0 };
+  rpcCandleDebug = { built: 0, failed: 0, lastError: "", lastMs: 0 };
   private universeInFlight = false;
   private geckoChain: Promise<void> = Promise.resolve();
   private lastGeckoAt = 0;
@@ -215,7 +217,17 @@ export class MarketFeed {
       lastRealTickAt: this.lastRealTickAt,
       pairsCached: this.cache.size,
       detail: this.detail,
-    };
+      gecko: {
+        cooling: hostCooling(GECKO_POOL),
+        lastStatus: this.geckoDebug.lastStatus,
+        lastAt: this.geckoDebug.lastAt || null,
+        lastError: this.geckoDebug.lastError || null,
+        ok: this.geckoDebug.ok,
+        failed: this.geckoDebug.failed,
+        skippedWhileCooling: this.geckoDebug.skippedCooling,
+      },
+      rpcCandles: { ...this.rpcCandleDebug },
+    } as FeedStatus;
   }
 
   list(): Candidate[] {
@@ -268,8 +280,9 @@ export class MarketFeed {
 
     if (next.size > 0) {
       for (const [key, value] of next) this.cache.set(key, value);
-      if (this.cache.size > 80) {
-        const keep = this.list().slice(0, 80);
+      if (this.cache.size > 160) {
+        const score = (c: Candidate) => (c.liquidityUsd >= 15_000 ? 1 : 0) * Math.log10(1 + c.volumeH1) + Math.log10(1 + c.liquidityUsd) * 0.25;
+        const keep = [...this.cache.values()].sort((a, b) => score(b) - score(a)).slice(0, 160);
         this.cache = new Map(keep.map((c) => [c.pairAddress, c]));
       }
       this.source = dexOk && geckoOk ? "hybrid" : dexOk ? "dexscreener" : "geckoterminal";
@@ -840,6 +853,7 @@ export class MarketFeed {
 
   private async geckoJson(url: string): Promise<unknown> {
     if (hostCooling(url)) {
+      this.geckoDebug.skippedCooling += 1;
       throw new FeedError("Rate limited — retrying real feed (api.geckoterminal.com)", 429, true);
     }
     const run = this.geckoChain.then(async () => {
@@ -849,7 +863,25 @@ export class MarketFeed {
       const wait = Math.max(0, 2500 - (Date.now() - this.lastGeckoAt));
       if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
       this.lastGeckoAt = Date.now();
-      return fetchJson(url);
+      try {
+        const out = await fetchJson(url);
+        this.geckoDebug.ok += 1;
+        this.geckoDebug.lastStatus = 200;
+        this.geckoDebug.lastAt = Date.now();
+        this.geckoDebug.lastError = "";
+        return out;
+      } catch (err) {
+        this.geckoDebug.failed += 1;
+        this.geckoDebug.lastAt = Date.now();
+        if (err instanceof FeedError) {
+          this.geckoDebug.lastStatus = err.status || "network";
+          this.geckoDebug.lastError = err.message;
+        } else {
+          this.geckoDebug.lastStatus = "error";
+          this.geckoDebug.lastError = err instanceof Error ? err.message : "unknown";
+        }
+        throw err;
+      }
     });
     this.geckoChain = run.then(
       () => undefined,
@@ -872,32 +904,63 @@ export class MarketFeed {
     return out;
   }
 
+  private dexSearchAt = 0;
+  private dexSearchCache: Candidate[] = [];
+
   private async loadDexUniverse(): Promise<Candidate[]> {
     const addresses = new Set<string>();
-    for (const url of [DEX_BOOSTS, DEX_PROFILES]) {
-      const payload = (await fetchJson(url)) as Array<{ chainId?: string; tokenAddress?: string }>;
-      for (const item of Array.isArray(payload) ? payload : []) {
-        if (item.chainId === "solana" && item.tokenAddress) addresses.add(item.tokenAddress);
+    for (const url of [
+      DEX_BOOSTS,
+      DEX_PROFILES,
+      "https://api.dexscreener.com/token-boosts/top/v1",
+      "https://api.dexscreener.com/community-takeovers/latest/v1",
+    ]) {
+      try {
+        const payload = (await fetchJson(url)) as Array<{ chainId?: string; tokenAddress?: string }>;
+        for (const item of Array.isArray(payload) ? payload : []) {
+          if (item.chainId === "solana" && item.tokenAddress) addresses.add(item.tokenAddress);
+        }
+      } catch (err) {
+        if (err instanceof FeedError && err.rateLimited) this.rateLimited = true;
       }
     }
     const out: Candidate[] = [];
-    const list = [...addresses].slice(0, 30);
-    if (list.length > 0) {
-      const payload = (await fetchJson(`${DEX_TOKENS}${list.join(",")}`)) as { pairs?: DexPair[] };
-      for (const pair of payload.pairs ?? []) {
-        const candidate = this.fromDex(pair);
-        if (candidate) out.push(candidate);
+    const list = [...addresses].slice(0, 120);
+    for (let i = 0; i < list.length; i += 30) {
+      try {
+        const payload = (await fetchJson(DEX_TOKENS + list.slice(i, i + 30).join(","))) as { pairs?: DexPair[] };
+        for (const pair of payload.pairs ?? []) {
+          const candidate = this.fromDex(pair);
+          if (candidate) out.push(candidate);
+        }
+      } catch (err) {
+        if (err instanceof FeedError && err.rateLimited) this.rateLimited = true;
       }
     }
-    try {
-      const search = (await fetchJson(DEX_SEARCH)) as { pairs?: DexPair[] };
-      for (const pair of search.pairs ?? []) {
-        const candidate = this.fromDex(pair);
-        if (candidate) out.push(candidate);
+    // Broader discovery via DexScreener search (refreshed every 2 min to stay light on the API).
+    if (Date.now() - this.dexSearchAt >= 120_000 || this.dexSearchCache.length === 0) {
+      const found: Candidate[] = [];
+      const queries = ["SOL", "pump", "pumpswap", "raydium", "meteora", "bonk", "pumpfun", "meme", "WIF", "JUP", "POPCAT", "FARTCOIN", "TRUMP", "PENGU", "ai", "cat", "dog"];
+      for (let i = 0; i < queries.length; i += 4) {
+        const chunk = queries.slice(i, i + 4);
+        const results = await Promise.all(
+          chunk.map((q) =>
+            fetchJson("https://api.dexscreener.com/latest/dex/search?q=" + encodeURIComponent(q)).catch(() => null),
+          ),
+        );
+        for (const r of results) {
+          for (const pair of ((r as { pairs?: DexPair[] } | null)?.pairs ?? [])) {
+            const candidate = this.fromDex(pair);
+            if (candidate) found.push(candidate);
+          }
+        }
       }
-    } catch (err) {
-      if (err instanceof FeedError && err.rateLimited) this.rateLimited = true;
+      if (found.length > 0) {
+        this.dexSearchCache = found;
+        this.dexSearchAt = Date.now();
+      }
     }
+    out.push(...this.dexSearchCache);
     return out;
   }
 
@@ -980,5 +1043,224 @@ export class MarketFeed {
       color: colorFor(symbol),
       updatedAt: Date.now(),
     };
+  }
+
+  private rpcMinuteCache = new Map<string, { at: number; candles: OhlcvCandle[]; lastSwapAt: number }>();
+  private rpcMinuteInflight = new Map<string, Promise<OhlcvCandle[]>>();
+
+  /** True when GeckoTerminal is not cooling and its last call did not fail. */
+  geckoHealthy(): boolean {
+    if (hostCooling(GECKO_POOL)) return false;
+    if (this.geckoDebug.lastStatus !== null && this.geckoDebug.lastStatus !== 200 && Date.now() - this.geckoDebug.lastAt < 120_000) return false;
+    return true;
+  }
+
+  /**
+   * Forward sampler: every ~12 s, read real DexScreener prices for the tracked active pairs
+   * (batch endpoint, up to 30 pairs per call) and aggregate them server-side into 1-minute bars.
+   * Used for pools whose on-chain signature history is flooded by non-swap transactions.
+   */
+  private sampled = new Map<string, Map<number, { o: number; h: number; l: number; c: number }>>();
+  private samplerTimer: ReturnType<typeof setInterval> | null = null;
+  samplerDebug = { polls: 0, lastAt: 0, lastError: "", tracked: 0, errors: 0 };
+
+  startPriceSampler(): void {
+    if (this.samplerTimer) return;
+    const run = () => void this.samplePrices();
+    setTimeout(run, 3000).unref();
+    this.samplerTimer = setInterval(run, 12_000);
+    this.samplerTimer.unref();
+  }
+
+  private samplerTargets: string[] = [];
+  setSamplerTargets(pairs: string[]): void {
+    this.samplerTargets = pairs.slice(0, 60);
+  }
+
+  private async samplePrices(): Promise<void> {
+    try {
+      const active = [...this.cache.values()]
+        .filter((c) => c.priceUsd > 0 && c.liquidityUsd >= 10_000)
+        .sort((a, b) => b.volumeH1 - a.volumeH1)
+        .map((c) => c.pairAddress);
+      const targets = [...new Set([...this.samplerTargets, ...active])].slice(0, 60);
+      this.samplerDebug.tracked = targets.length;
+      const minute = Math.floor(Date.now() / 60_000);
+      for (let i = 0; i < targets.length; i += 30) {
+        const chunk = targets.slice(i, i + 30);
+        const payload = (await fetchJson("https://api.dexscreener.com/latest/dex/pairs/solana/" + chunk.join(","))) as {
+          pairs?: Array<{ pairAddress?: string; priceUsd?: string }> | null;
+          pair?: { pairAddress?: string; priceUsd?: string } | null;
+        };
+        const pairs = payload.pairs ?? (payload.pair ? [payload.pair] : []);
+        for (const p of pairs) {
+          const px = Number(p.priceUsd);
+          if (!p.pairAddress || !(px > 0)) continue;
+          const bars = this.sampled.get(p.pairAddress) ?? new Map<number, { o: number; h: number; l: number; c: number }>();
+          const cur = bars.get(minute);
+          if (cur) {
+            cur.h = Math.max(cur.h, px);
+            cur.l = Math.min(cur.l, px);
+            cur.c = px;
+          } else {
+            const prev = bars.get(minute - 1);
+            const o = prev ? prev.c : px;
+            bars.set(minute, { o, h: Math.max(o, px), l: Math.min(o, px), c: px });
+          }
+          for (const k of bars.keys()) if (k < minute - 90) bars.delete(k);
+          this.sampled.set(p.pairAddress, bars);
+        }
+      }
+      this.samplerDebug.polls += 1;
+      this.samplerDebug.lastAt = Date.now();
+      this.samplerDebug.lastError = "";
+    } catch (err) {
+      this.samplerDebug.errors += 1;
+      this.samplerDebug.lastError = err instanceof Error ? err.message : "unknown";
+    }
+  }
+
+  /** Sampled 1m closes, forward-filled across minutes with no poll, only from the first sample onward. */
+  sampledCandles(pairAddress: string): { candles: OhlcvCandle[]; lastSampleAt: number } {
+    const bars = this.sampled.get(pairAddress);
+    if (!bars || bars.size === 0) return { candles: [], lastSampleAt: 0 };
+    const keys = [...bars.keys()].sort((a, b) => a - b);
+    const nowMin = Math.floor(Date.now() / 60_000);
+    const out: OhlcvCandle[] = [];
+    let prev: { o: number; h: number; l: number; c: number } | null = null;
+    for (let m = keys[0]; m <= nowMin; m += 1) {
+      const b = bars.get(m);
+      if (b) {
+        out.push({ t: m * 60_000, ...b, v: 0 });
+        prev = b;
+      } else if (prev) {
+        out.push({ t: m * 60_000, o: prev.c, h: prev.c, l: prev.c, c: prev.c, v: 0 });
+      }
+    }
+    return { candles: out, lastSampleAt: this.samplerDebug.lastAt };
+  }
+
+  rpcMinuteFetchedAt(pairAddress: string): number | null {
+    return this.rpcMinuteCache.get(pairAddress)?.at ?? null;
+  }
+
+  /**
+   * Real 1-minute candles built from the pool's on-chain swaps (Solana RPC), used when GeckoTerminal
+   * is unavailable. Signatures are grouped by minute; up to 2 real swaps per minute (first and last)
+   * are decoded from vault balance deltas, so open/high/low/close come from actual trades.
+   * Minutes without swaps carry the previous close (standard empty-bar handling). USD conversion uses
+   * the pool's current SOL price implied by DexScreener (priceUsd / priceNative) or the live token price.
+   */
+  async loadRpcMinuteCandles(pairAddress: string, baseMint: string, tokenPriceUsd: number, minutes = 45): Promise<OhlcvCandle[]> {
+    const cached = this.rpcMinuteCache.get(pairAddress);
+    if (cached && Date.now() - cached.at < 30_000) return cached.candles;
+    const inflight = this.rpcMinuteInflight.get(pairAddress);
+    if (inflight) return inflight;
+    const job = this.buildRpcMinuteCandles(pairAddress, baseMint, tokenPriceUsd, minutes).finally(() => {
+      this.rpcMinuteInflight.delete(pairAddress);
+    });
+    this.rpcMinuteInflight.set(pairAddress, job);
+    return job;
+  }
+
+  private async buildRpcMinuteCandles(pairAddress: string, baseMint: string, tokenPriceUsd: number, minutes: number): Promise<OhlcvCandle[]> {
+    const t0 = Date.now();
+    try {
+      type Sig = { signature: string; blockTime?: number; err?: unknown };
+      const nowMin = Math.floor(Date.now() / 60_000);
+      const oldestWanted = (nowMin - minutes) * 60_000;
+      const sigs: Sig[] = [];
+      let before: string | undefined;
+      for (let page = 0; page < 3; page += 1) {
+        const batch = ((await rpcAny("getSignaturesForAddress", [pairAddress, { limit: 1000, ...(before ? { before } : {}) }])) ?? []) as Sig[];
+        sigs.push(...batch);
+        if (batch.length < 1000) break;
+        const last = batch[batch.length - 1];
+        before = last.signature;
+        if ((last.blockTime ?? 0) * 1000 < oldestWanted) break;
+      }
+      const ok = sigs.filter((s) => !s.err && s.blockTime && s.blockTime * 1000 >= oldestWanted);
+      if (ok.length === 0) throw new Error("no recent on-chain signatures");
+      // newest first; group by minute
+      const byMin = new Map<number, Sig[]>();
+      for (const s of ok) {
+        const m = Math.floor((s.blockTime ?? 0) / 60);
+        const list = byMin.get(m) ?? [];
+        list.push(s);
+        byMin.set(m, list);
+      }
+      const picks: Sig[] = [];
+      for (const list of byMin.values()) {
+        picks.push(list[0]);
+        if (list.length > 1) picks.push(list[list.length - 1]);
+        if (list.length > 4) picks.push(list[Math.floor(list.length / 2)]);
+      }
+      const fetched: Array<{ tx: RpcTx | null; blockTime?: number; signature: string }> = [];
+      for (let i = 0; i < picks.length; i += 10) {
+        const batch = picks.slice(i, i + 10);
+        const txs = await Promise.all(
+          batch.map((s) => rpcAny("getTransaction", [s.signature, { encoding: "jsonParsed", maxSupportedTransactionVersion: 1 }]).catch(() => null)),
+        );
+        txs.forEach((tx, j) => fetched.push({ tx: tx as RpcTx | null, blockTime: batch[j].blockTime, signature: batch[j].signature }));
+      }
+      if (!this.poolVaults.has(pairAddress)) {
+        this.poolVaults.set(pairAddress, discoverVaults(fetched.slice(0, 16).map((f) => f.tx), baseMint));
+      }
+      const vaults = this.poolVaults.get(pairAddress) ?? null;
+      const swaps: Array<{ t: number; priceSol: number }> = [];
+      for (const f of fetched) {
+        const tx = f.tx;
+        const meta = tx?.meta;
+        if (!tx || !meta || meta.err) continue;
+        const byOwner = (arr: RpcBal[] | undefined, mint: string) => {
+          const row = (arr ?? []).find((b) => b.owner === pairAddress && b.mint === mint);
+          return row ? Number(row.uiTokenAmount?.uiAmount ?? 0) : NaN;
+        };
+        const dBase = vaults
+          ? vaultAmount(tx, meta.postTokenBalances, vaults.base, baseMint) - vaultAmount(tx, meta.preTokenBalances, vaults.base, baseMint)
+          : byOwner(meta.postTokenBalances, baseMint) - byOwner(meta.preTokenBalances, baseMint);
+        const dQuote = vaults
+          ? vaultAmount(tx, meta.postTokenBalances, vaults.quote, SOL_MINT) - vaultAmount(tx, meta.preTokenBalances, vaults.quote, SOL_MINT)
+          : byOwner(meta.postTokenBalances, SOL_MINT) - byOwner(meta.preTokenBalances, SOL_MINT);
+        if (!Number.isFinite(dBase) || !Number.isFinite(dQuote) || Math.abs(dBase) <= 0 || Math.abs(dQuote) <= 0) continue;
+        swaps.push({ t: (f.blockTime ?? 0) * 1000, priceSol: Math.abs(dQuote) / Math.abs(dBase) });
+      }
+      if (swaps.length < 2) throw new Error("could not decode swaps (" + fetched.length + " tx fetched)");
+      swaps.sort((a, b) => a.t - b.t);
+      const solUsd = this.poolReserves.get(pairAddress)?.solUsd ?? 0;
+      const factor = solUsd > 0 ? solUsd : tokenPriceUsd > 0 ? tokenPriceUsd / swaps[swaps.length - 1].priceSol : 0;
+      if (!(factor > 0)) throw new Error("no USD conversion factor");
+      const groups = new Map<number, number[]>();
+      for (const s of swaps) {
+        const m = Math.floor(s.t / 60_000);
+        const g = groups.get(m) ?? [];
+        g.push(s.priceSol * factor);
+        groups.set(m, g);
+      }
+      const firstMin = Math.min(...groups.keys());
+      const out: OhlcvCandle[] = [];
+      let prev = 0;
+      for (let m = firstMin; m <= nowMin; m += 1) {
+        const g = groups.get(m);
+        if (g && g.length) {
+          const o = prev > 0 ? prev : g[0];
+          out.push({ t: m * 60_000, o, h: Math.max(o, ...g), l: Math.min(o, ...g), c: g[g.length - 1], v: 0 });
+          prev = g[g.length - 1];
+        } else if (prev > 0) {
+          out.push({ t: m * 60_000, o: prev, h: prev, l: prev, c: prev, v: 0 });
+        }
+      }
+      this.rpcMinuteCache.set(pairAddress, { at: Date.now(), candles: out, lastSwapAt: swaps[swaps.length - 1].t });
+      this.rpcCandleDebug.built += 1;
+      this.rpcCandleDebug.lastMs = Date.now() - t0;
+      this.rpcCandleDebug.lastError = "";
+      return out;
+    } catch (err) {
+      this.rpcCandleDebug.failed += 1;
+      this.rpcCandleDebug.lastError = err instanceof Error ? err.message : "unknown";
+      this.rpcCandleDebug.lastMs = Date.now() - t0;
+      const cached = this.rpcMinuteCache.get(pairAddress);
+      return cached && Date.now() - cached.at < 180_000 ? cached.candles : [];
+    }
   }
 }
