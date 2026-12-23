@@ -33,6 +33,13 @@ import type {
   TradeRecord,
 } from "./types.ts";
 import { dexExtras, dexPairByAddress, dexPairsByToken } from "./grok.ts";
+import {
+  PRICE_CONFIRMED_MAX_AGE_MS,
+  candlesDisagreeWithDex,
+  checkTick,
+  samePair,
+  type PriceRef,
+} from "./priceGuard.ts";
 
 const START_EQUITY = 100;
 const TICK_MS = 500;
@@ -104,6 +111,12 @@ export class DeskEngine {
   private tickTimer: NodeJS.Timeout | null = null;
   private saveTimer: NodeJS.Timeout | null = null;
   private pricePollAt = 0;
+  /** Last DexScreener price validated for a pair (price guard reference). */
+  private dexRef: PriceRef | null = null;
+  /** Pair that this.lastPrice belongs to, and when it was last confirmed by a validated source. */
+  private lastPricePair = "";
+  private lastPriceConfirmedAt = 0;
+  private guardRejects = 0;
   private tradePollAt = 0;
   private ohlcvPollAt = 0;
   private listeners = new Set<(snap: DeskSnapshot) => void>();
@@ -143,6 +156,7 @@ export class DeskEngine {
     this.initRiskFields();
     this.applyOneShotMigrations();
     await this.applyGrokManualMigration();
+    this.applyRoboBadTickCorrection();
     if (saved) {
       console.log(
         "[persist] Restored state from " +
@@ -194,6 +208,8 @@ export class DeskEngine {
         updatedAt: Date.now(),
       };
       this.lastPrice = this.state.position.entryPrice;
+      this.lastPricePair = this.state.position.pairAddress;
+      this.lastPriceConfirmedAt = 0;
       this.openPrice = this.state.position.entryPrice;
       this.prices = [this.lastPrice];
       this.phase = this.state.position.halved ? "trail" : "hold";
@@ -631,7 +647,9 @@ export class DeskEngine {
       if (candles.length < 20) {
         const solUsd = this.reservesPair === pair ? this.reserves?.solUsd ?? 0 : 0;
         const rpcCandles = await this.market.loadRpcCandles(pair, candidate.address, solUsd, candidate.priceUsd);
-        if (rpcCandles.length > candles.length) candles = rpcCandles;
+        if (rpcCandles.length > candles.length && candlesDisagreeWithDex(rpcCandles, candidate.priceUsd)) {
+          this.noteGuardReject(pair, rpcCandles[rpcCandles.length - 1]?.c ?? 0, "on-chain candles disagree with DexScreener by >25%");
+        } else if (rpcCandles.length > candles.length) candles = rpcCandles;
       }
       if (this.candidate?.pairAddress !== pair) return;
       if (candles.length > 0) {
@@ -640,7 +658,11 @@ export class DeskEngine {
         const history = candles.map((c) => c.c);
         const live = this.lastPrice > 0 ? [this.lastPrice] : [];
         this.prices = [...history, ...live].slice(-240);
-        if (!(this.lastPrice > 0)) this.lastPrice = history[history.length - 1];
+        if (!(this.lastPrice > 0) && !candlesDisagreeWithDex(candles, candidate.priceUsd)) {
+          this.lastPrice = history[history.length - 1];
+          this.lastPricePair = pair;
+          this.lastPriceConfirmedAt = 0;
+        }
         this.openPrice = history[0];
         this.chartHistoryPair = pair;
       }
@@ -658,8 +680,14 @@ export class DeskEngine {
     const now = Date.now();
     if (now - this.pricePollAt >= PRICE_POLL_MS) {
       this.pricePollAt = now;
+      const polledPair = this.candidate.pairAddress;
       try {
         const updated = await this.market.refreshPair(this.candidate);
+        // The active pair may have changed while we awaited (e.g. a Grok manual buy). Never apply
+        // a price fetched for another pair.
+        if (!this.candidate || !samePair(polledPair, this.candidate.pairAddress) || (updated.pairAddress && !samePair(updated.pairAddress, polledPair))) {
+          if (updated.pairAddress && !samePair(updated.pairAddress, polledPair)) this.noteGuardReject(polledPair, updated.priceUsd, "DexScreener returned pair " + updated.pairAddress);
+        } else {
         this.candidate = {
           ...this.candidate,
           ...updated,
@@ -672,9 +700,13 @@ export class DeskEngine {
           clusterKnown: this.candidate.clusterKnown || updated.clusterKnown,
           riskSource: this.candidate.authorityKnown ? this.candidate.riskSource : updated.riskSource,
         };
-        if (updated.priceUsd > 0) this.applyLivePrice(updated.priceUsd);
+        if (updated.priceUsd > 0) {
+          this.dexRef = { pair: polledPair, price: updated.priceUsd, at: Date.now() };
+          this.applyLivePrice(updated.priceUsd, polledPair, "dexscreener");
+        }
         if (this.state.position && !this.state.position.initialLiquidityUsd && updated.liquidityUsd > 0) {
           this.state.position.initialLiquidityUsd = updated.liquidityUsd;
+        }
         }
       } catch (err) {
         this.log("SIGNAL", err instanceof Error ? err.message : "Live price refresh failed");
@@ -682,6 +714,7 @@ export class DeskEngine {
     }
     if (now - this.tradePollAt >= TRADE_POLL_MS) {
       this.tradePollAt = now;
+      const tradesPair = this.candidate.pairAddress;
       try {
         const loaded = await this.market.loadPoolTrades(
           this.candidate.pairAddress,
@@ -689,11 +722,15 @@ export class DeskEngine {
           this.candidate.priceUsd,
         );
         const trades = loaded.trades;
-        if (trades.length > 0) {
+        // Root cause of the ROBO bad tick: trades fetched for the previous pair arrived after the
+        // active pair had switched, and their price overwrote the new pair's live price.
+        if (!this.candidate || !samePair(tradesPair, this.candidate.pairAddress)) {
+          if (trades.length > 0) this.noteGuardReject(tradesPair, trades[0]?.price ?? 0, "pool trades arrived after active pair changed");
+        } else if (trades.length > 0) {
           this.marketTrades = trades;
           this.tradesSource = loaded.source;
           const latest = trades[0];
-          if (latest?.price > 0 && now - this.pricePollAt < 1500) this.applyLivePrice(latest.price);
+          if (latest?.price > 0 && now - this.pricePollAt < 1500) this.applyLivePrice(latest.price, tradesPair, "trade:" + loaded.source);
         }
       } catch (err) {
         if (this.marketTrades.length === 0) {
@@ -728,9 +765,31 @@ export class DeskEngine {
     if (this.reservesPair === this.candidate.pairAddress) this.rebuildAmmDepth();
   }
 
-  private applyLivePrice(price: number): void {
+  private noteGuardReject(pair: string, price: number, why: string): void {
+    this.guardRejects += 1;
+    const msg = "Price guard rejected tick " + price + " for pair " + pair + ": " + why;
+    if (msg !== this.lastFeedLog) {
+      this.lastFeedLog = msg;
+      this.log("SIGNAL", msg);
+    }
+  }
+
+  private applyLivePrice(price: number, pair = this.candidate?.pairAddress ?? "", source: "dexscreener" | string = "dexscreener"): void {
     if (!(price > 0)) return;
+    if (!this.candidate || !samePair(pair, this.candidate.pairAddress)) {
+      this.noteGuardReject(pair, price, "price belongs to a pair that is not active");
+      return;
+    }
+    if (source !== "dexscreener") {
+      const verdict = checkTick(pair, price, this.dexRef, Date.now());
+      if (!verdict.ok) {
+        this.noteGuardReject(pair, price, source + " " + (verdict.reason ?? ""));
+        return;
+      }
+    }
     this.lastPrice = price;
+    this.lastPricePair = pair;
+    this.lastPriceConfirmedAt = Date.now();
     if (this.candidate) this.candidate.priceUsd = price;
     if (this.chartCandlesPair && this.chartCandlesPair === this.candidate?.pairAddress && this.chartCandles.length > 0) {
       const last = this.chartCandles[this.chartCandles.length - 1];
@@ -831,6 +890,9 @@ export class DeskEngine {
     this.state.recentSymbols = this.state.recentSymbols.slice(-40);
     this.openPrice = picked.priceUsd;
     this.lastPrice = picked.priceUsd;
+    this.lastPricePair = picked.pairAddress;
+    this.lastPriceConfirmedAt = Date.now();
+    this.dexRef = { pair: picked.pairAddress, price: picked.priceUsd, at: Date.now() };
     this.soldIndex = null;
     this.soldMarker = false;
     this.vetoStamp = false;
@@ -1626,6 +1688,108 @@ export class DeskEngine {
     );
   }
 
+  /**
+   * Owner-approved 2026-12-23: correct the ROBO manual trade (grok-mxzzv7mm-jys18) that was closed
+   * at 13:33:08 Kuwait by the safety take-profit at 0.00313217. That price was a PENGU/SOL trade
+   * price written onto ROBO by an async pool-trade poll (bad tick); ROBO really traded at 0.0002128.
+   * Reprices the exit at the real 0.0002128 with the engine's own sell model and fixes cash,
+   * realized/daily PnL, fees, peak equity and the SELL rows. Original bogus values are kept in
+   * journal.correction. Runs exactly once (persisted flag). Mode is not changed.
+   */
+  private applyRoboBadTickCorrection(): void {
+    const FLAG = "fixRoboBadTick_20261223";
+    const m = { ...(this.state.migrations ?? {}) };
+    if (m[FLAG]) return;
+    const TRADE_ID = "grok-mxzzv7mm-jys18";
+    const BOGUS_FILL = 0.0031321708431998716;
+    const LIVE = 0.0002128;
+    const LIQ = 47500;
+    const journal = (this.state.grokJournal ?? []) as Array<GrokClosedTrade & { correction?: unknown }>;
+    const j = journal.find((t) => t.id === TRADE_ID);
+    let summary = "no matching bogus ROBO trade found; nothing changed";
+    if (j && Math.abs(j.exitPrice - BOGUS_FILL) < 1e-12 && !this.state.position) {
+      const qty = 93439.01977046467;
+      const notional = qty * LIVE;
+      const impactPct = Math.min(0.05, notional / (LIQ / 2 + notional));
+      const fill = LIVE * (1 - DEFAULT_EXIT_CONFIG.exitBaseSlippagePct * 0.5 - impactPct);
+      const gross = qty * fill;
+      const exitFee = Math.round((gross * DEFAULT_EXIT_CONFIG.exitFeePct + DEFAULT_EXIT_CONFIG.exitNetworkFeeUsd) * 10000) / 10000;
+      const net = Math.max(0, gross - exitFee);
+      const proceeds = roundMoney(net);
+      const bogusProceedsRaw = 291.92727334222576;
+      const pnl = roundMoney(net - (j.costUsd - 0.06));
+      const bogus = {
+        exitPrice: j.exitPrice,
+        proceedsUsd: j.proceedsUsd,
+        pnlUsd: j.pnlUsd,
+        pnlPct: j.pnlPct,
+        feesUsd: j.feesUsd,
+        exitType: j.exitType,
+        cashAfter: this.state.cash,
+      };
+      const cashBefore = this.state.cash;
+      j.exitPrice = fill;
+      j.proceedsUsd = proceeds;
+      j.pnlUsd = pnl;
+      j.pnlPct = j.costUsd > 0 ? Math.round((pnl / j.costUsd) * 10000) / 100 : 0;
+      j.feesUsd = Math.round((0.06 + exitFee) * 10000) / 10000;
+      j.exitType = "corrected_bad_tick";
+      j.exitNote =
+        "Corrected: exit @ 0.00313217 was a bad tick (PENGU price written onto ROBO). Repriced at real ROBO market price 0.0002128 (on-chain swap 13:33:08) with normal sell fees/impact.";
+      j.correction = {
+        flag: FLAG,
+        correctedAt: Date.now(),
+        realLivePrice: LIVE,
+        realLivePriceSource: "on-chain ROBO/SOL swap at 13:33:08 Kuwait (3.59066e-6 SOL) x SOL/USD 59.26 implied by DexScreener live 0.0002128 at entry",
+        original: bogus,
+      };
+      // Cash: remove the bogus proceeds, add the corrected proceeds (delta keeps any later activity intact).
+      this.state.cash = roundMoney(cashBefore - bogusProceedsRaw + net);
+      const pnlDelta = pnl - bogus.pnlUsd;
+      this.state.realizedPnl = roundMoney((this.state.realizedPnl ?? 0) + pnlDelta);
+      this.state.dailyRealizedPnl = roundMoney((this.state.dailyRealizedPnl ?? 0) + pnlDelta);
+      this.state.totalFeesUsd = Math.round(((this.state.totalFeesUsd ?? 0) - 0.7397 + exitFee) * 10000) / 10000;
+      // Peak equity was set by the fake win; recompute from the corrected equity, never below the $100 start.
+      this.state.peakEquity = Math.max(START_EQUITY, this.equity());
+      if (pnl < 0) this.state.consecutiveLosses = Math.max(this.state.consecutiveLosses ?? 0, 1);
+      for (const t of this.state.trades) {
+        if (t.symbol === "ROBO" && t.side === "SELL" && Math.abs(t.price - BOGUS_FILL) < 1e-12) {
+          t.price = fill;
+          t.sizeUsd = proceeds;
+          t.pnlUsd = pnl;
+          t.feesUsd = exitFee;
+          t.reason = "corrected_bad_tick: SELL ROBO repriced at real 0.0002128 (original bogus exit 0.00313217)";
+        }
+      }
+      for (const f of this.state.flows) {
+        if (f.symbol === "ROBO" && f.kind === "SELL" && Math.abs(f.amountUsd - bogusProceedsRaw) < 1e-6) {
+          f.amountUsd = net;
+          f.equity = this.state.cash;
+          f.note = "corrected_bad_tick: SELL ROBO repriced at real 0.0002128 (original bogus exit 0.00313217, proceeds $291.93)";
+        }
+      }
+      for (const e of this.state.events) {
+        if (e.symbol === "ROBO" && e.type === "tp2_exit" && e.message.includes("0.00313217")) {
+          e.type = "corrected_bad_tick" as DeskEvent["type"];
+          e.equity = this.state.cash;
+          e.pnlUsd = pnl;
+          e.message =
+            "Corrected bad tick: SELL ROBO @ " + fill.toFixed(8) + " (real market 0.0002128) · " + (pnl >= 0 ? "+" : "-") + "$" + Math.abs(pnl).toFixed(2) + " · original bogus exit @ 0.00313217 (+$271.93) discarded";
+        }
+      }
+      summary =
+        "cash " + cashBefore.toFixed(2) + " -> " + this.state.cash.toFixed(2) + "; exit fill " + fill.toFixed(8) + "; pnl " + pnl.toFixed(2);
+      this.log(
+        "JOURNAL",
+        "Correction (bad tick): ROBO exit repriced from bogus 0.00313217 to " + fill.toFixed(8) + " (real market 0.0002128). Equity $" + this.equity().toFixed(2) + ".",
+      );
+    }
+    m[FLAG] = true;
+    this.state.migrations = m;
+    this.dirty = true;
+    console.log("[migration] " + FLAG + ": " + summary);
+  }
+
   /** Same cost model as the automatic engine. */
   private manualBuyFill(livePrice: number, usd: number, liquidityUsd: number): { fill: number; fee: number; impactPct: number; slipPct: number } {
     const impactPct = liquidityUsd > 0 ? usd / (liquidityUsd / 2 + usd) : 0.01;
@@ -1663,6 +1827,9 @@ export class DeskEngine {
     this.candidate = { ...c };
     this.openPrice = c.priceUsd;
     this.lastPrice = c.priceUsd;
+    this.lastPricePair = c.pairAddress;
+    this.lastPriceConfirmedAt = Date.now();
+    this.dexRef = { pair: c.pairAddress, price: c.priceUsd, at: Date.now() };
     this.prices = [c.priceUsd];
     this.marketTrades = [];
     this.chartCandles = [];
@@ -1802,6 +1969,10 @@ export class DeskEngine {
           if (rc.length < 20 && deadline - Date.now() > 1500) {
             const fresh = (await withTimeout(this.market.loadRpcMinuteCandles(c.pairAddress, c.address, c.priceUsd).catch(() => []), Math.min(12_000, deadline - Date.now()))) ?? [];
             if (fresh.length > rc.length) rc = fresh;
+          }
+          if (rc.length > cs.length && candlesDisagreeWithDex(rc, c.priceUsd)) {
+            // On-chain candles disagree with the DexScreener price by >25%: ignore them (price guard).
+            rc = [];
           }
           if (rc.length > cs.length) {
             cs = rc;
@@ -1992,6 +2163,9 @@ export class DeskEngine {
     this.state.entries += 1;
     this.state.position = pos;
     this.lastPrice = live;
+    this.lastPricePair = pos.pairAddress;
+    this.lastPriceConfirmedAt = now;
+    this.dexRef = { pair: pos.pairAddress, price: live, at: now };
     this.soldIndex = null;
     this.soldMarker = false;
     this.setPhase("hold");
@@ -2075,7 +2249,10 @@ export class DeskEngine {
     const { price: live } = await this.livePriceOf(c);
     if (!(live > 0)) return { status: 503, body: { ok: false, error: "no fresh live price for " + pos.symbol } };
     if (this.state.position !== pos) return { status: 409, body: { ok: false, error: "position changed meanwhile (safety exit?)" } };
-    if (this.candidate?.pairAddress === pos.pairAddress) this.applyLivePrice(live);
+    if (this.candidate?.pairAddress === pos.pairAddress) {
+      this.dexRef = { pair: pos.pairAddress, price: live, at: Date.now() };
+      this.applyLivePrice(live, pos.pairAddress, "dexscreener");
+    }
     const full = fraction >= 0.999 || pos.remainingQty * (1 - fraction) * live < 0.01;
     const res = full
       ? this.closeManual(pos, live, "manual_exit", "SELL", note)
@@ -2202,6 +2379,10 @@ export class DeskEngine {
     const pos = this.state.position;
     if (!pos || pos.strategy !== "grok-manual" || !pos.manual || !(this.lastPrice > 0)) return;
     if (this.candidate && this.candidate.pairAddress !== pos.pairAddress) return;
+    // Exits only on a confirmed price that belongs to this position's pair and is recent.
+    if (this.lastPricePair !== pos.pairAddress) return;
+    if (!(this.lastPriceConfirmedAt > 0) || Date.now() - this.lastPriceConfirmedAt > PRICE_CONFIRMED_MAX_AGE_MS) return;
+    if (this.dexRef && this.dexRef.pair === pos.pairAddress && !checkTick(pos.pairAddress, this.lastPrice, this.dexRef, Date.now()).ok) return;
     const mp = pos.manual;
     const price = this.lastPrice;
     pos.peakPrice = Math.max(pos.peakPrice, price);

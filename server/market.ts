@@ -967,7 +967,8 @@ export class MarketFeed {
   private async loadDexPair(address: string, pairAddress: string): Promise<Candidate | null> {
     const payload = (await fetchJson(`${DEX_TOKENS}${address}`)) as { pairs?: DexPair[] };
     const pairs = (payload.pairs ?? []).map((pair) => this.fromDex(pair)).filter((pair): pair is Candidate => Boolean(pair));
-    return pairs.find((pair) => pair.pairAddress === pairAddress) ?? pairs.sort((a, b) => b.liquidityUsd - a.liquidityUsd)[0] ?? null;
+    // Never silently substitute another pool of the same token: its price can differ completely.
+    return pairs.find((pair) => pair.pairAddress === pairAddress) ?? null;
   }
 
   private async loadGeckoPool(pairAddress: string): Promise<Candidate | null> {
