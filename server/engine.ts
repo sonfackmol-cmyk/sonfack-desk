@@ -1754,7 +1754,20 @@ export class DeskEngine {
       const top = list.slice(0, 10);
       for (let i = 0; i < top.length; i += 3) {
         const chunk = top.slice(i, i + 3);
-        const res = await Promise.all(chunk.map((c) => this.market.loadOhlcvCandles(c.pairAddress).catch(() => [])));
+        const res = await Promise.all(
+          chunk.map(async (c) => {
+            let cs = await this.market.loadOhlcvCandles(c.pairAddress).catch(() => []);
+            if (cs.length < 5) {
+              const tc = await this.market.loadTradeCandles(c.pairAddress).catch(() => []);
+              if (tc.length > cs.length) cs = tc;
+            }
+            if (cs.length < 5) {
+              const rc = await this.market.loadRpcCandles(c.pairAddress, c.address, 0, c.priceUsd).catch(() => []);
+              if (rc.length > cs.length) cs = rc;
+            }
+            return cs;
+          }),
+        );
         res.forEach((cs, j) => candleMap.set(chunk[j].pairAddress, cs.slice(-30).map((k) => k.c)));
       }
     }
