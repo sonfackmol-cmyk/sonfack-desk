@@ -1745,31 +1745,31 @@ export class DeskEngine {
       const top = list.slice(0, 12);
       for (let i = 0; i < top.length; i += 4) {
         const chunk = top.slice(i, i + 4);
-        const res = await Promise.all(chunk.map((c) => this.market.loadRisk(c).catch(() => c)));
+        const res = await Promise.all(chunk.map((c) => Promise.race([this.market.loadRisk(c).catch(() => c), new Promise<Candidate>((res2) => setTimeout(() => res2(c), 4000).unref())])));
         res.forEach((c) => riskMap.set(c.pairAddress, c));
       }
     }
     const candleMap = new Map<string, number[]>();
     if (withCandles) {
-      const top = list.slice(0, 10);
-      for (let i = 0; i < top.length; i += 3) {
-        const chunk = top.slice(i, i + 3);
-        const res = await Promise.all(
-          chunk.map(async (c) => {
-            let cs = await this.market.loadOhlcvCandles(c.pairAddress).catch(() => []);
-            if (cs.length < 5) {
-              const tc = await this.market.loadTradeCandles(c.pairAddress).catch(() => []);
+      // Time-boxed: only cached/quick candle sources, at most 8 pairs, hard ~7 s budget.
+      const deadline = Date.now() + 7000;
+      const withTimeout = <T,>(pr: Promise<T>, ms: number): Promise<T | null> =>
+        Promise.race([pr, new Promise<null>((res) => setTimeout(() => res(null), Math.max(0, ms)).unref())]);
+      const top = list.slice(0, 8);
+      await withTimeout(
+        Promise.all(
+          top.map(async (c) => {
+            const cached = this.chartCandlesPair === c.pairAddress ? this.chartCandles : [];
+            let cs: OhlcvCandle[] = cached.length >= 5 ? cached : await this.market.loadOhlcvCandles(c.pairAddress).catch(() => []);
+            if (cs.length < 5 && Date.now() < deadline) {
+              const tc = (await withTimeout(this.market.loadTradeCandles(c.pairAddress).catch(() => []), deadline - Date.now())) ?? [];
               if (tc.length > cs.length) cs = tc;
             }
-            if (cs.length < 5) {
-              const rc = await this.market.loadRpcCandles(c.pairAddress, c.address, 0, c.priceUsd).catch(() => []);
-              if (rc.length > cs.length) cs = rc;
-            }
-            return cs;
+            if (cs.length > 0) candleMap.set(c.pairAddress, cs.slice(-30).map((k) => k.c));
           }),
-        );
-        res.forEach((cs, j) => candleMap.set(chunk[j].pairAddress, cs.slice(-30).map((k) => k.c)));
-      }
+        ),
+        7500,
+      );
     }
     const pairs = list.map((c) => {
       const e = extras.get(c.pairAddress);
