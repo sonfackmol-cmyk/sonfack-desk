@@ -1,4 +1,5 @@
 import { FeedError, anyRateLimited, fetchJson, hostCooling, rateLimitedHosts } from "./http.ts";
+import { rankCandlePriority } from "./candleCoverage.ts";
 import type { Candidate, FeedStatus, MarketSource, MarketTrade } from "./types.ts";
 
 const DEX_BOOSTS = "https://api.dexscreener.com/token-boosts/latest/v1";
@@ -1046,6 +1047,25 @@ export class MarketFeed {
     };
   }
 
+  /** Pairs (e.g. the open position) that must get candle budget first. Set by the engine. */
+  private candlePriorityPairs: string[] = [];
+  setCandlePriorityPairs(pairs: string[]): void {
+    this.candlePriorityPairs = pairs.filter(Boolean).slice(0, 5);
+  }
+
+  /** Recently known DexScreener pair age in minutes (filled by the DexScreener sampler), or null. */
+  private sampledPairCreatedAt = new Map<string, number>();
+  private pairAgeMinutes(pairAddress: string): number | null {
+    const c = this.sampledPairCreatedAt.get(pairAddress);
+    return c && c > 0 ? (Date.now() - c) / 60_000 : null;
+  }
+
+  /** GeckoTerminal candles already cached (no network), if fetched within maxAgeMs. */
+  ohlcvCached(pairAddress: string, maxAgeMs = 180_000): OhlcvCandle[] {
+    const c = this.ohlcvCache.get(pairAddress);
+    return c && Date.now() - c.at < maxAgeMs ? c.candles : [];
+  }
+
   private rpcMinuteCache = new Map<string, { at: number; candles: OhlcvCandle[]; lastSwapAt: number }>();
   private rpcMinuteInflight = new Map<string, Promise<OhlcvCandle[]>>();
 
@@ -1083,10 +1103,33 @@ export class MarketFeed {
     const t0 = Date.now();
     let warmed = 0;
     try {
-      const targets = [...this.cache.values()]
-        .filter((c) => c.priceUsd > 0 && c.liquidityUsd >= 15_000 && c.volumeH1 >= 5_000)
-        .sort((a, b) => b.volumeH1 - a.volumeH1)
-        .slice(0, 14);
+      const pool = [...this.cache.values()].filter((c) => c.priceUsd > 0 && c.liquidityUsd >= 15_000 && c.volumeH1 >= 5_000);
+      const ranked = rankCandlePriority(
+        [
+          ...this.candlePriorityPairs
+            .map((pa) => this.cache.get(pa))
+            .filter((c): c is Candidate => Boolean(c && c.priceUsd > 0)),
+          ...pool.sort((a, b) => b.volumeH1 - a.volumeH1),
+        ].map((c) => ({
+          c,
+          pairAddress: c.pairAddress,
+          liquidityUsd: c.liquidityUsd,
+          volumeH1: c.volumeH1,
+          pairAgeMinutes: this.pairAgeMinutes(c.pairAddress),
+        })),
+        this.candlePriorityPairs[0] ?? "",
+      ).map((x) => x.c);
+      // Spend the on-chain budget on pairs that still lack >= 20 real candles; pairs already covered
+      // by the DexScreener sampler are skipped so the RPC load stays bounded.
+      const now = Date.now();
+      const needy = ranked.filter((c) => {
+        if (this.candlePriorityPairs.includes(c.pairAddress)) return true;
+        const samp = this.sampledCandles(c.pairAddress).candles;
+        const rpc = this.rpcMinuteCached(c.pairAddress);
+        const covered = (s: OhlcvCandle[]) => s.length >= 20 && now - s[s.length - 1].t <= 240_000;
+        return !(covered(samp) || covered(rpc));
+      });
+      const targets = (needy.length > 0 ? needy : ranked).slice(0, 16);
       const deadline = t0 + 120_000;
       for (let i = 0; i < targets.length && Date.now() < deadline; i += 2) {
         const chunk = targets.slice(i, i + 2);
@@ -1129,22 +1172,38 @@ export class MarketFeed {
 
   private async samplePrices(): Promise<void> {
     try {
-      const active = [...this.cache.values()]
+      // Sample the open position and the pairs that pass the trading hard filters first, then the
+      // rest by 1h volume, so every tradable pair accumulates real sampled 1m bars.
+      const activeC = [...this.cache.values()]
         .filter((c) => c.priceUsd > 0 && c.liquidityUsd >= 10_000)
-        .sort((a, b) => b.volumeH1 - a.volumeH1)
-        .map((c) => c.pairAddress);
-      const targets = [...new Set([...this.samplerTargets, ...active])].slice(0, 60);
+        .sort((a, b) => b.volumeH1 - a.volumeH1);
+      const pri = this.candlePriorityPairs
+        .map((pa) => this.cache.get(pa))
+        .filter((c): c is Candidate => Boolean(c && c.priceUsd > 0));
+      const active = rankCandlePriority(
+        [...pri, ...activeC].map((c) => ({
+          pairAddress: c.pairAddress,
+          liquidityUsd: c.liquidityUsd,
+          volumeH1: c.volumeH1,
+          pairAgeMinutes: this.pairAgeMinutes(c.pairAddress),
+        })),
+        this.candlePriorityPairs[0] ?? "",
+      ).map((x) => x.pairAddress);
+      const targets = [...new Set([...this.candlePriorityPairs, ...this.samplerTargets, ...active])].slice(0, 60);
       this.samplerDebug.tracked = targets.length;
       const minute = Math.floor(Date.now() / 60_000);
       for (let i = 0; i < targets.length; i += 30) {
         const chunk = targets.slice(i, i + 30);
         const payload = (await fetchJson("https://api.dexscreener.com/latest/dex/pairs/solana/" + chunk.join(","))) as {
-          pairs?: Array<{ pairAddress?: string; priceUsd?: string }> | null;
-          pair?: { pairAddress?: string; priceUsd?: string } | null;
+          pairs?: Array<{ pairAddress?: string; priceUsd?: string; pairCreatedAt?: number }> | null;
+          pair?: { pairAddress?: string; priceUsd?: string; pairCreatedAt?: number } | null;
         };
         const pairs = payload.pairs ?? (payload.pair ? [payload.pair] : []);
         for (const p of pairs) {
           const px = Number(p.priceUsd);
+          if (p.pairAddress && typeof p.pairCreatedAt === "number" && p.pairCreatedAt > 0) {
+            this.sampledPairCreatedAt.set(p.pairAddress, p.pairCreatedAt);
+          }
           if (!p.pairAddress || !(px > 0)) continue;
           const bars = this.sampled.get(p.pairAddress) ?? new Map<number, { o: number; h: number; l: number; c: number }>();
           const cur = bars.get(minute);

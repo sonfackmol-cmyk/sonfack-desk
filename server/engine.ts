@@ -1,4 +1,5 @@
 import { MarketFeed, type OhlcvCandle } from "./market.ts";
+import { pickCachedCandles, rankCandlePriority, type CandleSeries } from "./candleCoverage.ts";
 import { hostCooling } from "./http.ts";
 import { StateStore, defaultState, type PersistenceStatus } from "./persist.ts";
 import { runScout, type ScoutReport } from "./agents/scout.ts";
@@ -612,6 +613,7 @@ export class DeskEngine {
     this.busy = true;
     try {
       this.rollDailyWindowIfNeeded();
+      this.market.setCandlePriorityPairs(this.state.position?.pairAddress ? [this.state.position.pairAddress] : []);
       await this.market.refreshUniverse();
       await this.refreshActiveMarket();
       this.noteFeed();
@@ -1947,11 +1949,50 @@ export class DeskEngine {
     const candleAgeMap = new Map<string, number | null>();
     const candleSrcMap = new Map<string, string>();
     if (withCandles) {
-      // Fresh 1m candles (< 3 min old): GeckoTerminal when it answers, otherwise real on-chain swaps via Solana RPC.
+      // Fresh 1m candles (< 3 min old): GeckoTerminal when it answers, otherwise real on-chain swaps via Solana RPC,
+      // extended or replaced by real DexScreener-sampled 1m bars.
       const deadline = Date.now() + 25_000;
       const withTimeout = <T,>(pr: Promise<T>, ms: number): Promise<T | null> =>
         Promise.race([pr, new Promise<null>((res) => setTimeout(() => res(null), Math.max(0, ms)).unref())]);
-      const targets = priorityPairs.filter((c) => c.liquidityUsd > 0).slice(0, 12);
+      const store = (c: Candidate, pick: CandleSeries | null) => {
+        if (!pick) return;
+        candleMap.set(c.pairAddress, pick.candles.slice(-30).map((k) => k.c));
+        candleSrcMap.set(c.pairAddress, pick.src);
+        candleAgeMap.set(c.pairAddress, pick.fetchedAt != null ? Math.max(0, Math.round((Date.now() - pick.fetchedAt) / 1000)) : null);
+      };
+      // 1) Every returned pair: attach real candles that are already cached (no network).
+      const cachedOnly = (c: Candidate) => {
+        let base: CandleSeries | null = null;
+        const g = this.market.ohlcvCached(c.pairAddress, 180_000);
+        if (g.length > 0) base = { candles: g, src: "geckoterminal", fetchedAt: this.market.ohlcvFetchedAt(c.pairAddress) };
+        const rc = this.market.rpcMinuteCached(c.pairAddress);
+        if (rc.length > (base?.candles.length ?? 0)) base = { candles: rc, src: "solana-rpc", fetchedAt: this.market.rpcMinuteFetchedAt(c.pairAddress) };
+        const samp = this.market.sampledCandles(c.pairAddress).candles;
+        const pick = pickCachedCandles(base, samp, this.market.samplerDebug.lastAt || null, c.priceUsd, Date.now());
+        if (pick && pick.candles.length > (candleMap.get(c.pairAddress)?.length ?? 0)) store(c, pick);
+      };
+      const returned: Candidate[] = [...list];
+      if (posPair && !returned.some((c) => c.pairAddress === posPair)) {
+        const pc = this.market.list().find((c) => c.pairAddress === posPair);
+        if (pc) returned.push(pc);
+      }
+      for (const c of returned) cachedOnly(c);
+
+      // 2) Network budget goes first to the open position and pairs that pass the trading hard filters
+      //    and still have fewer than 20 candles.
+      const metrics = (c: Candidate) => {
+        const ex = extras.get(c.pairAddress);
+        return {
+          pairAddress: c.pairAddress,
+          liquidityUsd: ex?.liquidityUsd ?? c.liquidityUsd,
+          volumeH1: ex?.volumeH1 ?? c.volumeH1,
+          pairAgeMinutes: ex?.pairCreatedAt ? (Date.now() - ex.pairCreatedAt) / 60_000 : null,
+        };
+      };
+      const ranked = rankCandlePriority(returned.filter((c) => c.liquidityUsd > 0).map((c) => ({ c, ...metrics(c) })), posPair).map((x) => x.c);
+      const targets = ranked
+        .filter((c) => c.pairAddress === posPair || (candleMap.get(c.pairAddress)?.length ?? 0) < 20)
+        .slice(0, 12);
       const geckoOkRecently = this.market.geckoHealthy();
       const one = async (c: Candidate) => {
         let cs: OhlcvCandle[] = [];
@@ -1970,37 +2011,15 @@ export class DeskEngine {
             const fresh = (await withTimeout(this.market.loadRpcMinuteCandles(c.pairAddress, c.address, c.priceUsd).catch(() => []), Math.min(12_000, deadline - Date.now()))) ?? [];
             if (fresh.length > rc.length) rc = fresh;
           }
-          if (rc.length > cs.length && candlesDisagreeWithDex(rc, c.priceUsd)) {
-            // On-chain candles disagree with the DexScreener price by >25%: ignore them (price guard).
-            rc = [];
-          }
           if (rc.length > cs.length) {
             cs = rc;
             src = "solana-rpc";
             fetchedAt = this.market.rpcMinuteFetchedAt(c.pairAddress);
           }
         }
-        // Merge forward-sampled DexScreener prices (real) for minutes after the historical series ends.
         const samp = this.market.sampledCandles(c.pairAddress).candles;
-        if (samp.length > 0) {
-          if (cs.length === 0) {
-            cs = samp;
-            src = "dexscreener-sampled";
-            fetchedAt = this.market.samplerDebug.lastAt || null;
-          } else {
-            const lastT = cs[cs.length - 1].t;
-            const extra = samp.filter((k) => k.t > lastT);
-            if (extra.length > 0) cs = [...cs, ...extra];
-          }
-        }
-        if (cs.length > 0) {
-          // Drop if the newest candle is older than 3 minutes.
-          const newest = cs[cs.length - 1].t;
-          if (Date.now() - newest > 180_000 + 60_000) return;
-          candleMap.set(c.pairAddress, cs.slice(-30).map((k) => k.c));
-          candleSrcMap.set(c.pairAddress, src);
-          candleAgeMap.set(c.pairAddress, fetchedAt != null ? Math.max(0, Math.round((Date.now() - fetchedAt) / 1000)) : null);
-        }
+        const pick = pickCachedCandles(cs.length > 0 ? { candles: cs, src, fetchedAt } : null, samp, this.market.samplerDebug.lastAt || null, c.priceUsd, Date.now());
+        if (pick && pick.candles.length >= (candleMap.get(c.pairAddress)?.length ?? 0)) store(c, pick);
       };
       for (let i = 0; i < targets.length && deadline - Date.now() > 1500; i += 4) {
         await Promise.all(targets.slice(i, i + 4).map((c) => one(c)));
