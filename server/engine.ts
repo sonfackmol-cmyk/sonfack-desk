@@ -1740,9 +1740,30 @@ export class DeskEngine {
     const extras = await dexExtras(list.map((c) => c.pairAddress));
     const withCandles = opts.candles !== false;
     const withRisk = opts.risk !== false;
+    // Prioritize open position and active liquid pairs (not dead $1-volume pools) for risk and fresh candles.
+    const posPair = this.state.position?.pairAddress ?? "";
+    const activeByVol = list
+      .filter((c) => {
+        const ex = extras.get(c.pairAddress);
+        const liq = ex?.liquidityUsd ?? c.liquidityUsd;
+        const vol1h = ex?.volumeH1 ?? c.volumeH1;
+        return liq >= 15_000 && vol1h >= 5_000;
+      })
+      .sort((a, b) => (extras.get(b.pairAddress)?.volumeH1 ?? b.volumeH1) - (extras.get(a.pairAddress)?.volumeH1 ?? a.volumeH1));
+    const priorityPairs: Candidate[] = [];
+    const seenPri = new Set<string>();
+    const addPri = (c: Candidate | undefined) => {
+      if (!c || seenPri.has(c.pairAddress)) return;
+      seenPri.add(c.pairAddress);
+      priorityPairs.push(c);
+    };
+    if (posPair) addPri(list.find((c) => c.pairAddress === posPair) ?? this.market.list().find((c) => c.pairAddress === posPair));
+    for (const c of activeByVol) addPri(c);
+    for (const c of list) addPri(c);
+
     const riskMap = new Map<string, Candidate>();
     if (withRisk) {
-      const top = list.slice(0, 12);
+      const top = priorityPairs.slice(0, 12);
       for (let i = 0; i < top.length; i += 4) {
         const chunk = top.slice(i, i + 4);
         const res = await Promise.all(chunk.map((c) => Promise.race([this.market.loadRisk(c).catch(() => c), new Promise<Candidate>((res2) => setTimeout(() => res2(c), 4000).unref())])));
@@ -1750,31 +1771,33 @@ export class DeskEngine {
       }
     }
     const candleMap = new Map<string, number[]>();
+    const candleAgeMap = new Map<string, number | null>();
     if (withCandles) {
-      // Time-boxed: only cached/quick candle sources, at most 8 pairs, hard ~7 s budget.
-      const deadline = Date.now() + 7000;
+      // Fetch fresh 1m candles (max 3 min stale) for open position + top active liquid pairs, time-boxed to ~14 s.
+      const deadline = Date.now() + 14_000;
       const withTimeout = <T,>(pr: Promise<T>, ms: number): Promise<T | null> =>
         Promise.race([pr, new Promise<null>((res) => setTimeout(() => res(null), Math.max(0, ms)).unref())]);
-      const top = list.slice(0, 8);
-      await withTimeout(
-        Promise.all(
-          top.map(async (c) => {
-            const cached = this.chartCandlesPair === c.pairAddress ? this.chartCandles : [];
-            let cs: OhlcvCandle[] = cached.length >= 5 ? cached : await this.market.loadOhlcvCandles(c.pairAddress).catch(() => []);
-            if (cs.length < 5 && Date.now() < deadline) {
-              const tc = (await withTimeout(this.market.loadTradeCandles(c.pairAddress).catch(() => []), deadline - Date.now())) ?? [];
-              if (tc.length > cs.length) cs = tc;
-            }
-            if (cs.length > 0) candleMap.set(c.pairAddress, cs.slice(-30).map((k) => k.c));
-          }),
-        ),
-        7500,
-      );
+      const targets = priorityPairs.slice(0, Math.min(5, Math.max(3, activeByVol.length + (posPair ? 1 : 0))));
+      for (const c of targets) {
+        const remaining = deadline - Date.now();
+        if (remaining < 1000) break;
+        let cs = (await withTimeout(this.market.loadOhlcvCandles(c.pairAddress, 180_000).catch(() => []), remaining)) ?? [];
+        if (cs.length < 5 && deadline - Date.now() >= 2500) {
+          const tc = (await withTimeout(this.market.loadTradeCandles(c.pairAddress).catch(() => []), deadline - Date.now())) ?? [];
+          if (tc.length > cs.length) cs = tc;
+        }
+        if (cs.length > 0) {
+          candleMap.set(c.pairAddress, cs.slice(-30).map((k) => k.c));
+          const fetchedAt = this.market.ohlcvFetchedAt(c.pairAddress);
+          candleAgeMap.set(c.pairAddress, fetchedAt != null ? Math.max(0, Math.round((Date.now() - fetchedAt) / 1000)) : null);
+        }
+      }
     }
     const pairs = list.map((c) => {
       const e = extras.get(c.pairAddress);
       const r = riskMap.get(c.pairAddress) ?? c;
       const closes = candleMap.get(c.pairAddress);
+      const candlesAgeSec = candleAgeMap.get(c.pairAddress) ?? null;
       const ageMs = e?.pairCreatedAt ? Date.now() - e.pairCreatedAt : null;
       return {
         symbol: c.symbol,
@@ -1804,6 +1827,7 @@ export class DeskEngine {
           mixerOrInsiderCluster: r.clusterKnown ? r.mixerCluster : null,
         },
         candles1m: closes && closes.length ? closes : null,
+        candlesAgeSec: closes && closes.length ? candlesAgeSec : null,
         updatedAt: c.updatedAt,
       };
     });

@@ -188,6 +188,7 @@ function vaultAmount(tx: RpcTx, arr: RpcBal[] | undefined, vault: string, mint: 
 export class MarketFeed {
   private cache = new Map<string, Candidate>();
   private lastUniverseAt = 0;
+  private lastGeckoUniverseAt = 0;
   private universeInFlight = false;
   private geckoChain: Promise<void> = Promise.resolve();
   private lastGeckoAt = 0;
@@ -238,13 +239,19 @@ export class MarketFeed {
     let geckoOk = false;
     const errors: string[] = [];
 
-    try {
-      const geckoPools = await this.loadGeckoUniverse();
-      for (const candidate of geckoPools) next.set(candidate.pairAddress, candidate);
-      geckoOk = geckoPools.length > 0;
-    } catch (err) {
-      errors.push(err instanceof Error ? err.message : "geckoterminal unavailable");
-      if (err instanceof FeedError && err.rateLimited) this.rateLimited = true;
+    const needGeckoUniv = force || this.cache.size === 0 || Date.now() - this.lastGeckoUniverseAt >= 65_000;
+    if (needGeckoUniv && !hostCooling(GECKO_POOL)) {
+      this.lastGeckoUniverseAt = Date.now();
+      try {
+        const geckoPools = await this.loadGeckoUniverse();
+        for (const candidate of geckoPools) next.set(candidate.pairAddress, candidate);
+        geckoOk = geckoPools.length > 0;
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : "geckoterminal unavailable");
+        if (err instanceof FeedError && err.rateLimited) this.rateLimited = true;
+      }
+    } else if (Date.now() - this.lastGeckoUniverseAt < 180_000 && !hostCooling(GECKO_POOL)) {
+      geckoOk = true;
     }
 
     try {
@@ -292,7 +299,7 @@ export class MarketFeed {
       if (err instanceof FeedError && err.rateLimited) this.rateLimited = true;
       this.lastError = err instanceof Error ? err.message : "dex pair refresh failed";
     }
-    if (!got || Date.now() - updated.updatedAt > 1000) {
+    if (!got && !hostCooling(GECKO_POOL)) {
       try {
         const gecko = await this.loadGeckoPool(candidate.pairAddress);
         if (gecko) {
@@ -384,12 +391,18 @@ export class MarketFeed {
   private tradesFailAt = new Map<string, number>();
   private poolReserves = new Map<string, PoolReserves>();
 
-  /** Real 1-minute OHLCV candles from GeckoTerminal, cached 45s, with backoff after failures. */
-  async loadOhlcvCandles(pairAddress: string): Promise<OhlcvCandle[]> {
+  ohlcvFetchedAt(pairAddress: string): number | null {
+    return this.ohlcvCache.get(pairAddress)?.at ?? null;
+  }
+
+  /** Real 1-minute OHLCV candles from GeckoTerminal, cached 45s, never returning stale cache past maxStaleMs. */
+  async loadOhlcvCandles(pairAddress: string, maxStaleMs = 300_000): Promise<OhlcvCandle[]> {
+    const now = Date.now();
     const cached = this.ohlcvCache.get(pairAddress);
-    if (cached && Date.now() - cached.at < 45_000) return cached.candles;
+    const cacheFresh = Boolean(cached && now - cached.at <= maxStaleMs);
+    if (cached && now - cached.at < 45_000) return cached.candles;
     const failedAt = this.ohlcvFailAt.get(pairAddress) ?? 0;
-    if (Date.now() - failedAt < 15_000) return cached?.candles ?? [];
+    if (now - failedAt < 15_000) return cacheFresh ? cached!.candles : [];
     try {
       const url = `${GECKO_POOL}${pairAddress}/ohlcv/minute?aggregate=1&limit=60&currency=usd`;
       const payload = (await this.geckoJson(url)) as {
@@ -409,7 +422,7 @@ export class MarketFeed {
     } catch {
       this.ohlcvFailAt.set(pairAddress, Date.now());
     }
-    return cached?.candles ?? [];
+    return cacheFresh ? cached!.candles : [];
   }
 
   /**
@@ -826,8 +839,14 @@ export class MarketFeed {
   }
 
   private async geckoJson(url: string): Promise<unknown> {
+    if (hostCooling(url)) {
+      throw new FeedError("Rate limited — retrying real feed (api.geckoterminal.com)", 429, true);
+    }
     const run = this.geckoChain.then(async () => {
-      const wait = Math.max(0, 1200 - (Date.now() - this.lastGeckoAt));
+      if (hostCooling(url)) {
+        throw new FeedError("Rate limited — retrying real feed (api.geckoterminal.com)", 429, true);
+      }
+      const wait = Math.max(0, 2500 - (Date.now() - this.lastGeckoAt));
       if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
       this.lastGeckoAt = Date.now();
       return fetchJson(url);
