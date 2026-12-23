@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import express from "express";
 import { WebSocketServer, type WebSocket } from "ws";
 import { DeskEngine } from "./engine.ts";
+import { grokTokenConfigured, grokTokenOk } from "./grok.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -20,7 +21,7 @@ app.use(express.json({ limit: "32kb" }));
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, x-grok-token");
   if (req.method === "OPTIONS") {
     res.status(204).end();
     return;
@@ -63,6 +64,63 @@ app.post("/api/control", (req, res) => {
   if (typeof body.paused === "boolean") engine.setPaused(body.paused);
   if (body.check) engine.requestCheck();
   res.json({ ok: true, paused: engine.status().paused });
+});
+
+
+// Grok Bot manual trading API (token-protected via header x-grok-token = GROK_TRADE_TOKEN).
+app.use("/api/grok", (req, res, next) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!grokTokenConfigured()) {
+    res.status(503).json({ ok: false, error: "GROK_TRADE_TOKEN not configured" });
+    return;
+  }
+  if (!grokTokenOk(req.header("x-grok-token"))) {
+    res.status(401).json({ ok: false, error: "unauthorized" });
+    return;
+  }
+  next();
+});
+
+app.get("/api/grok/market", async (req, res) => {
+  try {
+    const q = req.query;
+    const out = await engine.grokMarket({
+      candles: q.candles !== "0",
+      risk: q.risk !== "0",
+      limit: typeof q.limit === "string" ? Number(q.limit) || 40 : 40,
+    });
+    res.json(out);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : "market error" });
+  }
+});
+
+app.post("/api/grok/buy", async (req, res) => {
+  try {
+    const r = await engine.grokBuy((req.body ?? {}) as Record<string, unknown>);
+    res.status(r.status).json(r.body);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : "buy error" });
+  }
+});
+
+app.post("/api/grok/sell", async (req, res) => {
+  try {
+    const r = await engine.grokSell((req.body ?? {}) as Record<string, unknown>);
+    res.status(r.status).json(r.body);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : "sell error" });
+  }
+});
+
+app.get("/api/grok/journal", (req, res) => {
+  const raw = typeof req.query.since === "string" ? req.query.since : "";
+  let since = 0;
+  if (raw) {
+    const n = Number(raw);
+    since = Number.isFinite(n) ? (n < 1e11 ? n * 1000 : n) : Date.parse(raw) || 0;
+  }
+  res.json(engine.grokJournal(since));
 });
 
 app.use(express.static(DIST, { index: false, maxAge: "1h" }));

@@ -22,20 +22,29 @@ import type {
   DeskSnapshot,
   Flight,
   FlowRecord,
+  GrokClosedTrade,
   LogLine,
   MarketTrade,
+  Position,
   PersistedState,
   Phase,
   PreflightCheck,
   Tag,
   TradeRecord,
 } from "./types.ts";
+import { dexExtras, dexPairByAddress, dexPairsByToken } from "./grok.ts";
 
 const START_EQUITY = 100;
 const TICK_MS = 500;
 const PRICE_POLL_MS = 3500;
 const TRADE_POLL_MS = 7000;
 const POST_LOSS_COOLDOWN_MS = 60_000;
+
+export const MANUAL_RULES = [
+  "Mode: GROK MANUEL — Grok Bot trade lui-même",
+  "02 / Grok Bot choisit ses entrées et sorties via sa propre stratégie; le moteur automatique n'ouvre aucune position",
+  "03 / Sécurité par trade : stop / take-profit / trailing fixés par Grok Bot, vérifiés à chaque tick de prix",
+];
 
 export const RULES = [
   "01 / SMC Pipeline: Sweep → Reclaim → Bullish MSS → Displacement → FVG → Retest → Volume Confirm (closed candles)",
@@ -133,6 +142,7 @@ export class DeskEngine {
     this.state = saved ?? defaultState();
     this.initRiskFields();
     this.applyOneShotMigrations();
+    await this.applyGrokManualMigration();
     if (saved) {
       console.log(
         "[persist] Restored state from " +
@@ -158,6 +168,7 @@ export class DeskEngine {
       if (!this.state.position.strategy) {
         this.state.position.strategy = "legacy-handoff";
       }
+      const restoredManual = this.state.position.strategy === "grok-manual";
       this.candidate = {
         symbol: this.state.position.symbol,
         name: this.state.position.name,
@@ -193,7 +204,9 @@ export class DeskEngine {
         "CHIEF",
         "Restored open " +
           this.state.position.symbol +
-          " paper position under PUMPYEAR EXIT A-F rules. Waiting for live price.",
+          (restoredManual
+            ? " Grok manual paper position. Safety stop/TP/trail active. Waiting for live price."
+            : " paper position under PUMPYEAR EXIT A-F rules. Waiting for live price."),
       );
       this.recordAgentTask("CHIEF", this.state.position.symbol, "POSITION_MANAGEMENT", "Restored open position", 100, 1);
       void this.hydrateActiveChart();
@@ -496,7 +509,7 @@ export class DeskEngine {
         : [],
       trades: this.state.trades.slice(-60).reverse(),
       flows: this.state.flows.slice(-40).reverse(),
-      rules: RULES,
+      rules: this.isManual() ? MANUAL_RULES : RULES,
     };
   }
 
@@ -522,7 +535,8 @@ export class DeskEngine {
       marketSource: snap.marketSource,
       feed: snap.feed,
       recentEvents: this.state.events.slice(-12).reverse(),
-      rules: RULES,
+      rules: this.isManual() ? MANUAL_RULES : RULES,
+      mode: this.isManual() ? "manual" : "auto",
       paperTrading: true,
       realMarketData: true,
       persistence: this.persistenceStatus(),
@@ -583,6 +597,7 @@ export class DeskEngine {
       await this.market.refreshUniverse();
       await this.refreshActiveMarket();
       this.noteFeed();
+      if (this.isManual() && this.state.position?.strategy === "grok-manual") this.manageManualSafety();
       if (!this.state.paused) await this.advancePhase();
       this.broadcast(false);
       if (this.dirty) this.scheduleChangeSave();
@@ -1043,6 +1058,11 @@ export class DeskEngine {
     }
     if (elapsed < 3200 || !chief) return;
 
+    if (this.isManual() && chief.authorized) {
+      this.rejectCandidate("Mode GROK MANUEL — Grok Bot trade lui-même; automatic entry skipped (" + chief.explanation + ")", false);
+      return;
+    }
+
     if (!chief.authorized) {
       const isVeto = !rug?.approved || !risk?.approved;
       this.rejectCandidate(chief.explanation, isVeto);
@@ -1092,6 +1112,10 @@ export class DeskEngine {
   }
 
   private enterPosition(): void {
+    if (this.isManual()) {
+      this.rejectCandidate("Mode GROK MANUEL — automatic entry disabled", false);
+      return;
+    }
     const c = this.candidate;
     if (!c || !this.lastChief || !this.lastRug || !this.lastRisk || !this.lastSignal) {
       this.setPhase("idle");
@@ -1184,6 +1208,11 @@ export class DeskEngine {
   private managePosition(): void {
     const pos = this.state.position;
     if (!pos || !(this.lastPrice > 0)) return;
+    // Manual positions are only exited by Grok or by their own safety stop/TP/trail.
+    if (pos.strategy === "grok-manual" || this.isManual()) {
+      this.manageManualSafety();
+      return;
+    }
 
     const candles = this.chartCandlesPair === pos.pairAddress ? this.chartCandles : [];
     const smc =
@@ -1458,6 +1487,691 @@ export class DeskEngine {
     return price.toFixed(8);
   }
 
+
+  private isManual(): boolean {
+    return this.state.mode === "manual";
+  }
+
+  /** Owner request 2026-12-23: Grok Bot trades the demo account manually. Runs exactly once (persisted flag). */
+  private async applyGrokManualMigration(): Promise<void> {
+    const m = { ...(this.state.migrations ?? {}) };
+    if (m.freshWallet100_grokManual_20261223) {
+      this.state.migrations = m;
+      return;
+    }
+    const now = Date.now();
+    let closedAtLive: Record<string, unknown> | null = null;
+    const openPos = this.state.position;
+    if (openPos) {
+      let live = 0;
+      let source = "live";
+      try {
+        const upd = await this.market.refreshPair({
+          symbol: openPos.symbol,
+          name: openPos.name,
+          address: openPos.address,
+          pairAddress: openPos.pairAddress,
+          dexId: openPos.dexId,
+          priceUsd: openPos.entryPrice,
+          liquidityUsd: openPos.initialLiquidityUsd ?? 0,
+        } as Candidate);
+        live = upd.priceUsd;
+      } catch {
+        live = 0;
+      }
+      if (!(live > 0)) {
+        live = openPos.entryPrice;
+        source = "entry price (live price unavailable)";
+      }
+      const proceeds = this.manualSellFill(openPos, live, openPos.remainingQty, openPos.initialLiquidityUsd ?? 0);
+      const pnl = proceeds.net - openPos.remainingCostUsd;
+      this.state.cash = roundMoney(this.state.cash + proceeds.net);
+      closedAtLive = {
+        symbol: openPos.symbol,
+        pairAddress: openPos.pairAddress,
+        livePrice: live,
+        priceSource: source,
+        fillPrice: proceeds.fill,
+        proceedsUsd: roundMoney(proceeds.net),
+        pnlUsd: roundMoney(pnl),
+      };
+      this.state.trades.push({
+        id: uid("manual"),
+        ts: now,
+        symbol: openPos.symbol,
+        side: "SELL",
+        price: proceeds.fill,
+        sizeUsd: roundMoney(proceeds.net),
+        qty: openPos.remainingQty,
+        pnlUsd: roundMoney(pnl),
+        reason: "Closed at live price for fresh $100 Grok manual start",
+        feesUsd: proceeds.fee,
+      });
+      this.emitEvent(
+        "manual_exit",
+        openPos.symbol,
+        "Closed " + openPos.symbol + " at live price for fresh $100 Grok manual start · " + (pnl >= 0 ? "+" : "") + "$" + pnl.toFixed(2),
+        roundMoney(pnl),
+      );
+    }
+    const archive = { ...(this.state.archive ?? {}) };
+    archive.preGrokManual20261223 = {
+      archivedAt: now,
+      cash: this.state.cash,
+      equity: this.state.cash,
+      startedAt: this.state.startedAt,
+      scanned: this.state.scanned,
+      vetoes: this.state.vetoes,
+      entries: this.state.entries,
+      exits: this.state.exits,
+      closedOpenPosition: closedAtLive,
+      positionBeforeClose: openPos ?? null,
+      trades: this.state.trades,
+      events: this.state.events,
+      flows: this.state.flows,
+      tags: this.state.tags,
+      logs: this.state.logs,
+      realizedPnl: this.state.realizedPnl ?? 0,
+      totalFeesUsd: this.state.totalFeesUsd ?? 0,
+      dailyStartEquity: this.state.dailyStartEquity,
+      dailyRealizedPnl: this.state.dailyRealizedPnl ?? 0,
+      consecutiveLosses: this.state.consecutiveLosses ?? 0,
+      peakEquity: this.state.peakEquity,
+      maxDrawdownPct: this.state.maxDrawdownPct ?? 0,
+      emergencyMode: Boolean(this.state.emergencyMode),
+      mode: this.state.mode ?? "auto",
+      grokJournal: this.state.grokJournal ?? [],
+    };
+    this.state.archive = archive;
+    this.state.position = null;
+    this.state.cash = START_EQUITY;
+    this.state.startedAt = now;
+    this.state.scanned = 0;
+    this.state.vetoes = 0;
+    this.state.entries = 0;
+    this.state.exits = 0;
+    this.state.trades = [];
+    this.state.events = [];
+    this.state.tags = [];
+    this.state.logs = [];
+    this.state.stoppedSymbols = [];
+    this.state.recentSymbols = [];
+    this.state.grokJournal = [];
+    this.state.flows = [
+      { ts: now, kind: "SEED", symbol: "USD", amountUsd: START_EQUITY, equity: START_EQUITY, note: "Demo account funded at $100.00" },
+    ];
+    this.state.realizedPnl = 0;
+    this.state.totalFeesUsd = 0;
+    this.state.peakEquity = START_EQUITY;
+    this.state.maxDrawdownPct = 0;
+    this.state.dailyDate = utcDateKey(now);
+    this.state.dailyStartEquity = START_EQUITY;
+    this.state.dailyRealizedPnl = 0;
+    this.state.consecutiveLosses = 0;
+    this.state.emergencyMode = false;
+    this.state.cooldownUntil = 0;
+    this.state.mode = "manual";
+    m.freshWallet100_grokManual_20261223 = true;
+    m.freshWallet100_20261222 = true;
+    m.resetDaily20261222 = true;
+    this.state.migrations = m;
+    this.dirty = true;
+    this.log("CHIEF", "Mode: GROK MANUEL — Grok Bot trade lui-même");
+    this.log("JOURNAL", "Nouveau portefeuille démo : 100 $ · Mode GROK MANUEL (demande du propriétaire). Historique précédent archivé.");
+    console.log(
+      "[migration] freshWallet100_grokManual_20261223 applied; cash 100; mode manual; closed position:",
+      closedAtLive ? String(closedAtLive.symbol) : "none",
+    );
+  }
+
+  /** Same cost model as the automatic engine. */
+  private manualBuyFill(livePrice: number, usd: number, liquidityUsd: number): { fill: number; fee: number; impactPct: number; slipPct: number } {
+    const impactPct = liquidityUsd > 0 ? usd / (liquidityUsd / 2 + usd) : 0.01;
+    const slipPct = DEFAULT_RISK_CONFIG.baseSlippagePct * 0.5;
+    const fill = livePrice * (1 + impactPct + slipPct);
+    const fixed = (DEFAULT_RISK_CONFIG.networkFeeRoundTripUsd + DEFAULT_RISK_CONFIG.expectedFailedTxCostUsd) * 0.5;
+    const fee = Math.round((usd * DEFAULT_RISK_CONFIG.entryFeePct + fixed) * 10000) / 10000;
+    return { fill, fee, impactPct, slipPct };
+  }
+
+  private manualSellFill(
+    _pos: unknown,
+    livePrice: number,
+    qty: number,
+    liquidityUsd: number,
+  ): { fill: number; fee: number; net: number } {
+    const notional = qty * livePrice;
+    const impactPct = liquidityUsd > 0 ? Math.min(0.05, notional / (liquidityUsd / 2 + notional)) : 0.004;
+    const fill = livePrice * (1 - DEFAULT_EXIT_CONFIG.exitBaseSlippagePct * 0.5 - impactPct);
+    const gross = qty * fill;
+    const fee = Math.round((gross * DEFAULT_EXIT_CONFIG.exitFeePct + DEFAULT_EXIT_CONFIG.exitNetworkFeeUsd) * 10000) / 10000;
+    return { fill, fee, net: Math.max(0, gross - fee) };
+  }
+
+  private positionLiquidity(pos: Position): number {
+    if (this.candidate && this.candidate.pairAddress === pos.pairAddress && this.candidate.liquidityUsd > 0) {
+      return this.candidate.liquidityUsd;
+    }
+    const cached = this.market.list().find((c) => c.pairAddress === pos.pairAddress);
+    return cached?.liquidityUsd || pos.initialLiquidityUsd || 0;
+  }
+
+  private focusCandidate(c: Candidate): void {
+    if (this.candidate?.pairAddress === c.pairAddress) return;
+    this.candidate = { ...c };
+    this.openPrice = c.priceUsd;
+    this.lastPrice = c.priceUsd;
+    this.prices = [c.priceUsd];
+    this.marketTrades = [];
+    this.chartCandles = [];
+    this.chartCandlesPair = "";
+    this.chartHistoryPair = "";
+    this.ohlcvPollAt = 0;
+    this.tradePollAt = 0;
+    this.reservePollAt = 0;
+    void this.hydrateActiveChart();
+  }
+
+  private async resolvePair(pairAddress?: string, address?: string): Promise<Candidate | null> {
+    const list = this.market.list();
+    if (pairAddress) {
+      const hit = list.find((c) => c.pairAddress === pairAddress);
+      if (hit) return { ...hit };
+    }
+    if (!pairAddress && address) {
+      const hits = list.filter((c) => c.address === address).sort((a, b) => b.liquidityUsd - a.liquidityUsd);
+      if (hits[0]) return { ...hits[0] };
+    }
+    let pa = pairAddress;
+    let extra = pa ? await dexPairByAddress(pa) : null;
+    if (!extra && address) {
+      const found = await dexPairsByToken(address);
+      if (found) {
+        pa = found.pairAddress;
+        extra = found.extra;
+      }
+    }
+    if (!extra || !pa || !(extra.priceUsd && extra.priceUsd > 0) || !extra.address) return null;
+    const symbol = (extra.symbol ?? "TOKEN").slice(0, 16);
+    return {
+      symbol,
+      name: extra.name ?? symbol,
+      address: extra.address,
+      pairAddress: pa,
+      dexId: extra.dexId ?? "solana",
+      priceUsd: extra.priceUsd,
+      liquidityUsd: extra.liquidityUsd ?? 0,
+      volumeH1: extra.volumeH1 ?? 0,
+      volumeH24: extra.volumeH24 ?? 0,
+      priceChangeH24: extra.priceChangeH24 ?? 0,
+      priceChangeM5: extra.priceChangeM5 ?? 0,
+      mintAuthority: null,
+      freezeAuthority: null,
+      authorityKnown: false,
+      top10Pct: 0,
+      top10Known: false,
+      mixerCluster: false,
+      clusterKnown: false,
+      riskSource: "dexscreener",
+      source: "dexscreener",
+      color: "#00E5FF",
+      updatedAt: Date.now(),
+    };
+  }
+
+  private async livePriceOf(c: Candidate): Promise<{ price: number; candidate: Candidate }> {
+    try {
+      const upd = await this.market.refreshPair(c);
+      if (upd.priceUsd > 0 && Date.now() - upd.updatedAt < 120_000) return { price: upd.priceUsd, candidate: { ...c, ...upd } };
+    } catch {
+      // fall through
+    }
+    const extra = await dexPairByAddress(c.pairAddress);
+    if (extra?.priceUsd && extra.priceUsd > 0 && Date.now() - extra.at < 120_000) {
+      return { price: extra.priceUsd, candidate: { ...c, liquidityUsd: extra.liquidityUsd ?? c.liquidityUsd } };
+    }
+    return { price: 0, candidate: c };
+  }
+
+  async grokMarket(opts: { candles?: boolean; risk?: boolean; limit?: number } = {}): Promise<Record<string, unknown>> {
+    await this.market.refreshUniverse();
+    const limit = Math.max(1, Math.min(60, opts.limit ?? 40));
+    const list = this.market.list().filter((c) => c.priceUsd > 0).slice(0, limit);
+    const extras = await dexExtras(list.map((c) => c.pairAddress));
+    const withCandles = opts.candles !== false;
+    const withRisk = opts.risk !== false;
+    const riskMap = new Map<string, Candidate>();
+    if (withRisk) {
+      const top = list.slice(0, 12);
+      for (let i = 0; i < top.length; i += 4) {
+        const chunk = top.slice(i, i + 4);
+        const res = await Promise.all(chunk.map((c) => this.market.loadRisk(c).catch(() => c)));
+        res.forEach((c) => riskMap.set(c.pairAddress, c));
+      }
+    }
+    const candleMap = new Map<string, number[]>();
+    if (withCandles) {
+      const top = list.slice(0, 10);
+      for (let i = 0; i < top.length; i += 3) {
+        const chunk = top.slice(i, i + 3);
+        const res = await Promise.all(chunk.map((c) => this.market.loadOhlcvCandles(c.pairAddress).catch(() => [])));
+        res.forEach((cs, j) => candleMap.set(chunk[j].pairAddress, cs.slice(-30).map((k) => k.c)));
+      }
+    }
+    const pairs = list.map((c) => {
+      const e = extras.get(c.pairAddress);
+      const r = riskMap.get(c.pairAddress) ?? c;
+      const closes = candleMap.get(c.pairAddress);
+      const ageMs = e?.pairCreatedAt ? Date.now() - e.pairCreatedAt : null;
+      return {
+        symbol: c.symbol,
+        name: c.name,
+        address: c.address,
+        pairAddress: c.pairAddress,
+        dex: c.dexId,
+        price: e?.priceUsd ?? c.priceUsd,
+        liquidityUsd: e?.liquidityUsd ?? c.liquidityUsd,
+        volume: { m5: e?.volumeM5 ?? null, h1: e?.volumeH1 ?? c.volumeH1, h24: e?.volumeH24 ?? c.volumeH24 },
+        priceChange: {
+          m5: e?.priceChangeM5 ?? c.priceChangeM5,
+          h1: e?.priceChangeH1 ?? null,
+          h6: e?.priceChangeH6 ?? null,
+          h24: e?.priceChangeH24 ?? c.priceChangeH24,
+        },
+        txns: { m5: { buys: e?.buysM5 ?? null, sells: e?.sellsM5 ?? null }, h1: { buys: e?.buysH1 ?? null, sells: e?.sellsH1 ?? null } },
+        fdv: e?.fdv ?? null,
+        marketCap: e?.marketCap ?? null,
+        pairCreatedAt: e?.pairCreatedAt ?? null,
+        pairAgeMinutes: ageMs != null ? Math.round(ageMs / 60_000) : null,
+        rugcheck: {
+          checked: Boolean(r.authorityKnown || r.top10Known),
+          mintAuthority: r.authorityKnown ? (r.mintAuthority ? "set" : null) : null,
+          freezeAuthority: r.authorityKnown ? r.freezeAuthority : null,
+          top10Pct: r.top10Known ? Math.round(r.top10Pct * 100) / 100 : null,
+          mixerOrInsiderCluster: r.clusterKnown ? r.mixerCluster : null,
+        },
+        candles1m: closes && closes.length ? closes : null,
+        updatedAt: c.updatedAt,
+      };
+    });
+    return {
+      ok: true,
+      serverTime: Date.now(),
+      mode: this.isManual() ? "manual" : "auto",
+      feed: this.market.feedStatus(),
+      count: pairs.length,
+      pairs,
+      position: this.grokPositionView(),
+      wallet: { cash: roundMoney(this.state.cash), equity: roundMoney(this.equity()) },
+    };
+  }
+
+  private grokPositionView(): Record<string, unknown> | null {
+    const pos = this.state.position;
+    if (!pos) return null;
+    const price = this.candidate?.pairAddress === pos.pairAddress && this.lastPrice > 0 ? this.lastPrice : pos.entryPrice;
+    const mp = pos.manual;
+    return {
+      symbol: pos.symbol,
+      address: pos.address,
+      pairAddress: pos.pairAddress,
+      dex: pos.dexId,
+      strategy: pos.strategy ?? null,
+      entryPrice: pos.entryPrice,
+      price,
+      qty: pos.qty,
+      remainingQty: pos.remainingQty,
+      costUsd: pos.costUsd,
+      remainingCostUsd: pos.remainingCostUsd,
+      valueUsd: roundMoney(pos.remainingQty * price),
+      pnlUsd: roundMoney(pos.remainingQty * price - pos.remainingCostUsd + (mp?.realizedPnlUsd ?? 0)),
+      pnlPct: pos.entryPrice > 0 ? Math.round(((price - pos.entryPrice) / pos.entryPrice) * 10000) / 100 : 0,
+      halved: pos.halved,
+      stopPrice: pos.stopPrice,
+      takeProfitPrice: mp?.takeProfitPrice ?? null,
+      trailPrice: pos.trailPrice,
+      peakPrice: pos.peakPrice,
+      stopPct: mp?.stopPct ?? null,
+      takeProfitPct: mp?.takeProfitPct ?? null,
+      trailPct: mp?.trailPct ?? null,
+      note: mp?.note ?? null,
+      openedAt: pos.openedAt,
+    };
+  }
+
+  async grokBuy(body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
+    if (!this.isManual()) return { status: 409, body: { ok: false, error: "manual mode is off" } };
+    if (this.state.position) {
+      return { status: 409, body: { ok: false, error: "a position is already open (" + this.state.position.symbol + "); max 1 at a time" } };
+    }
+    const usd = Number(body.usd);
+    const stopPct = Number(body.stopPct);
+    const tp = body.takeProfitPct == null ? null : Number(body.takeProfitPct);
+    const trail = body.trailPct == null ? null : Number(body.trailPct);
+    const note = typeof body.note === "string" ? body.note.slice(0, 240) : "";
+    const pairAddress = typeof body.pairAddress === "string" && body.pairAddress ? body.pairAddress : undefined;
+    const address = typeof body.address === "string" && body.address ? body.address : undefined;
+    if (!pairAddress && !address) return { status: 400, body: { ok: false, error: "pairAddress or address required" } };
+    if (!(usd > 0)) return { status: 400, body: { ok: false, error: "usd must be > 0" } };
+    if (usd > this.state.cash + 1e-9) return { status: 400, body: { ok: false, error: "usd exceeds cash $" + this.state.cash.toFixed(2) } };
+    if (!(stopPct > 0 && stopPct < 100)) return { status: 400, body: { ok: false, error: "stopPct must be between 0 and 100 (percent)" } };
+    if (tp != null && !(tp > 0)) return { status: 400, body: { ok: false, error: "takeProfitPct must be > 0" } };
+    if (trail != null && !(trail > 0 && trail < 100)) return { status: 400, body: { ok: false, error: "trailPct must be between 0 and 100" } };
+
+    const resolved = await this.resolvePair(pairAddress, address);
+    if (!resolved) return { status: 404, body: { ok: false, error: "pair not found on live Solana feeds" } };
+    const { price: live, candidate: c } = await this.livePriceOf(resolved);
+    if (!(live > 0)) return { status: 503, body: { ok: false, error: "no fresh live price for " + resolved.symbol } };
+    if (this.state.position) return { status: 409, body: { ok: false, error: "a position was opened meanwhile" } };
+
+    const f = this.manualBuyFill(live, usd, c.liquidityUsd);
+    const qty = Math.max(0.01, usd - f.fee) / f.fill;
+    const now = Date.now();
+    const executionId = uid("grok");
+    const stopPrice = f.fill * (1 - stopPct / 100);
+    const tpPrice = tp != null ? f.fill * (1 + tp / 100) : null;
+    this.focusCandidate({ ...c, priceUsd: live });
+    const pos: Position = {
+      symbol: c.symbol,
+      name: c.name,
+      address: c.address,
+      pairAddress: c.pairAddress,
+      dexId: c.dexId,
+      entryPrice: f.fill,
+      qty,
+      remainingQty: qty,
+      costUsd: usd,
+      remainingCostUsd: usd,
+      stopPrice,
+      halfPrice: tpPrice ?? f.fill * 2,
+      halved: false,
+      peakPrice: f.fill,
+      trailPrice: null,
+      openedAt: now,
+      entryIndex: Math.max(0, this.prices.length - 1),
+      executionId,
+      entryFeeUsd: f.fee,
+      entrySlippagePct: f.slipPct + f.impactPct,
+      targetPrice: tpPrice ?? undefined,
+      initialLiquidityUsd: c.liquidityUsd,
+      strategy: "grok-manual",
+      manual: {
+        stopPct,
+        takeProfitPct: tp,
+        trailPct: trail,
+        note,
+        takeProfitPrice: tpPrice,
+        realizedPnlUsd: 0,
+        proceedsUsd: 0,
+        exitFeesUsd: 0,
+        partials: [],
+      },
+    };
+    this.state.cash = roundMoney(this.state.cash - usd);
+    this.state.totalFeesUsd = (this.state.totalFeesUsd ?? 0) + f.fee;
+    this.state.entries += 1;
+    this.state.position = pos;
+    this.lastPrice = live;
+    this.soldIndex = null;
+    this.soldMarker = false;
+    this.setPhase("hold");
+    this.chiefState = "POSITION_MANAGEMENT";
+    this.phaseAt = now;
+    this.armMonitorFlights();
+    this.pushTag(c.symbol, c.symbol + " LONG", "entry");
+    this.fly("SNIPER", 0.56, 0.42, "entry");
+    this.fly("EXIT", 0.68, 0.52, "stopwatch");
+    this.log(
+      "SNIPER",
+      "GROK MANUAL BUY " + c.symbol + " $" + usd.toFixed(2) + " @ " + this.fmtPrice(f.fill) + " (live " + this.fmtPrice(live) +
+        ", fee $" + f.fee.toFixed(3) + ", impact " + ((f.impactPct + f.slipPct) * 100).toFixed(2) + "%)" + (note ? " · " + note : ""),
+    );
+    this.log(
+      "EXIT",
+      "Safety armed on " + c.symbol + ": SL " + this.fmtPrice(stopPrice) + " (-" + stopPct + "%)" +
+        (tpPrice ? " · TP " + this.fmtPrice(tpPrice) + " (+" + tp + "%)" : "") + (trail != null ? " · trail " + trail + "%" : ""),
+    );
+    this.state.trades.push({
+      id: uid("buy"),
+      ts: now,
+      symbol: c.symbol,
+      side: "BUY",
+      price: f.fill,
+      sizeUsd: usd,
+      qty,
+      pnlUsd: 0,
+      reason: "Grok manual trade" + (note ? " · " + note : ""),
+      executionId,
+      feesUsd: f.fee,
+      slippagePct: f.slipPct + f.impactPct,
+    });
+    this.pushFlow("BUY", c.symbol, -usd, "Grok manual buy " + c.symbol + (note ? " · " + note : ""));
+    this.emitEvent(
+      "entry",
+      c.symbol,
+      "Grok manual trade: BUY " + c.symbol + " $" + usd.toFixed(2) + " @ " + this.fmtPrice(f.fill) + (note ? " · " + note : ""),
+    );
+    this.dirty = true;
+    this.scheduleChangeSave();
+    this.broadcast(true);
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        executionId,
+        symbol: c.symbol,
+        pairAddress: c.pairAddress,
+        livePrice: live,
+        fillPrice: f.fill,
+        feeUsd: f.fee,
+        impactPct: Math.round((f.impactPct + f.slipPct) * 10000) / 100,
+        qty,
+        usd,
+        stopPrice,
+        takeProfitPrice: tpPrice,
+        cash: this.state.cash,
+        position: this.grokPositionView(),
+      },
+    };
+  }
+
+  async grokSell(body: Record<string, unknown>): Promise<{ status: number; body: Record<string, unknown> }> {
+    const pos = this.state.position;
+    if (!pos) return { status: 409, body: { ok: false, error: "no open position" } };
+    if (pos.strategy !== "grok-manual") return { status: 409, body: { ok: false, error: "open position is not a Grok manual trade" } };
+    const fraction = body.fraction == null ? 1 : Number(body.fraction);
+    const note = typeof body.note === "string" ? body.note.slice(0, 240) : "";
+    if (!(fraction > 0 && fraction <= 1)) return { status: 400, body: { ok: false, error: "fraction must be in (0, 1]" } };
+    const c: Candidate = {
+      ...(this.candidate && this.candidate.pairAddress === pos.pairAddress ? this.candidate : ({} as Candidate)),
+      symbol: pos.symbol,
+      name: pos.name,
+      address: pos.address,
+      pairAddress: pos.pairAddress,
+      dexId: pos.dexId,
+      priceUsd: pos.entryPrice,
+      liquidityUsd: this.positionLiquidity(pos),
+    };
+    const { price: live } = await this.livePriceOf(c);
+    if (!(live > 0)) return { status: 503, body: { ok: false, error: "no fresh live price for " + pos.symbol } };
+    if (this.state.position !== pos) return { status: 409, body: { ok: false, error: "position changed meanwhile (safety exit?)" } };
+    if (this.candidate?.pairAddress === pos.pairAddress) this.applyLivePrice(live);
+    const full = fraction >= 0.999 || pos.remainingQty * (1 - fraction) * live < 0.01;
+    const res = full
+      ? this.closeManual(pos, live, "manual_exit", "SELL", note)
+      : this.partialManual(pos, live, fraction, note);
+    this.scheduleChangeSave();
+    this.broadcast(true);
+    return { status: 200, body: { ok: true, livePrice: live, ...res, cash: this.state.cash, equity: roundMoney(this.equity()) } };
+  }
+
+  private partialManual(pos: Position, live: number, fraction: number, note: string): Record<string, unknown> {
+    const mp = pos.manual!;
+    const sellQty = pos.remainingQty * fraction;
+    const f = this.manualSellFill(pos, live, sellQty, this.positionLiquidity(pos));
+    const costPart = pos.remainingCostUsd * fraction;
+    const pnl = f.net - costPart;
+    pos.remainingQty -= sellQty;
+    pos.remainingCostUsd -= costPart;
+    if (Math.abs(fraction - 0.5) < 0.011 || fraction >= 0.5) pos.halved = true;
+    mp.realizedPnlUsd += pnl;
+    mp.proceedsUsd += f.net;
+    mp.exitFeesUsd += f.fee;
+    mp.partials.push({ ts: Date.now(), fraction, price: f.fill, proceedsUsd: roundMoney(f.net), pnlUsd: roundMoney(pnl), note });
+    this.state.cash = roundMoney(this.state.cash + f.net);
+    this.state.realizedPnl = roundMoney((this.state.realizedPnl ?? 0) + pnl);
+    this.state.dailyRealizedPnl = roundMoney((this.state.dailyRealizedPnl ?? 0) + pnl);
+    this.state.totalFeesUsd = (this.state.totalFeesUsd ?? 0) + f.fee;
+    this.particles = true;
+    this.setPhase("half");
+    this.phaseAt = Date.now();
+    this.log("EXIT", "GROK MANUAL PARTIAL SELL " + Math.round(fraction * 100) + "% " + pos.symbol + " @ " + this.fmtPrice(f.fill) + " · Net " + (pnl >= 0 ? "+" : "") + "$" + pnl.toFixed(2) + (note ? " · " + note : ""));
+    this.state.trades.push({
+      id: uid("half"),
+      ts: Date.now(),
+      symbol: pos.symbol,
+      side: "HALF",
+      price: f.fill,
+      sizeUsd: roundMoney(f.net),
+      qty: sellQty,
+      pnlUsd: roundMoney(pnl),
+      reason: "Grok manual partial sell " + Math.round(fraction * 100) + "%" + (note ? " · " + note : ""),
+      feesUsd: f.fee,
+    });
+    this.pushFlow("HALF", pos.symbol, f.net, "Grok manual partial sell " + pos.symbol);
+    this.emitEvent("half_exit", pos.symbol, "Grok manual trade: sold " + Math.round(fraction * 100) + "% of " + pos.symbol + " @ " + this.fmtPrice(f.fill) + (note ? " · " + note : ""), roundMoney(pnl));
+    this.dirty = true;
+    return { action: "partial", fraction, symbol: pos.symbol, fillPrice: f.fill, proceedsUsd: roundMoney(f.net), pnlUsd: roundMoney(pnl), feeUsd: f.fee, position: this.grokPositionView() };
+  }
+
+  private closeManual(
+    pos: Position,
+    live: number,
+    eventType: DeskEvent["type"],
+    side: "SELL" | "STOP" | "TRAIL",
+    note: string,
+    label = "Grok manual trade: SELL",
+  ): Record<string, unknown> {
+    const mp = pos.manual!;
+    const f = this.manualSellFill(pos, live, pos.remainingQty, this.positionLiquidity(pos));
+    const pnl = f.net - pos.remainingCostUsd;
+    const totalPnl = pnl + mp.realizedPnlUsd;
+    const now = Date.now();
+    this.state.cash = roundMoney(this.state.cash + f.net);
+    this.state.realizedPnl = roundMoney((this.state.realizedPnl ?? 0) + pnl);
+    this.state.dailyRealizedPnl = roundMoney((this.state.dailyRealizedPnl ?? 0) + pnl);
+    this.state.totalFeesUsd = (this.state.totalFeesUsd ?? 0) + f.fee;
+    this.state.exits += 1;
+    this.state.position = null;
+    if (totalPnl < 0) this.state.consecutiveLosses = (this.state.consecutiveLosses ?? 0) + 1;
+    else this.state.consecutiveLosses = 0;
+    this.soldIndex = Math.max(0, this.prices.length - 1);
+    this.soldMarker = true;
+    this.particles = totalPnl >= 0;
+    this.pushTag(pos.symbol, side === "STOP" ? pos.symbol + " STOPPED" : pos.symbol + " SOLD", side === "STOP" ? "stopped" : "sold");
+    this.setPhase("exit");
+    this.phaseAt = now;
+    this.chiefState = "EXIT_AUTHORIZED";
+    this.fly("EXIT", 0.56, 0.48, side === "STOP" ? "stop" : "sold");
+    this.fly("JOURNAL", 0.84, 0.72, "log");
+    this.log("EXIT", label + " " + pos.symbol + " @ " + this.fmtPrice(f.fill) + " · Net " + (totalPnl >= 0 ? "+" : "") + "$" + totalPnl.toFixed(2) + (note ? " · " + note : ""));
+    this.log("CHIEF", "Position closed. Equity $" + this.equity().toFixed(2) + ".");
+    this.state.trades.push({
+      id: uid(side.toLowerCase()),
+      ts: now,
+      symbol: pos.symbol,
+      side,
+      price: f.fill,
+      sizeUsd: roundMoney(f.net),
+      qty: pos.remainingQty,
+      pnlUsd: roundMoney(pnl),
+      reason: label + (note ? " · " + note : ""),
+      feesUsd: f.fee,
+    });
+    this.pushFlow(side, pos.symbol, f.net, label + " " + pos.symbol);
+    this.emitEvent(eventType, pos.symbol, label + " " + pos.symbol + " @ " + this.fmtPrice(f.fill) + " · " + (totalPnl >= 0 ? "+" : "") + "$" + totalPnl.toFixed(2) + (note ? " · " + note : ""), roundMoney(totalPnl));
+    const proceeds = mp.proceedsUsd + f.net;
+    const rec: GrokClosedTrade = {
+      id: pos.executionId ?? uid("grok"),
+      symbol: pos.symbol,
+      address: pos.address,
+      pairAddress: pos.pairAddress,
+      dexId: pos.dexId,
+      openedAt: pos.openedAt,
+      closedAt: now,
+      entryPrice: pos.entryPrice,
+      exitPrice: f.fill,
+      costUsd: pos.costUsd,
+      proceedsUsd: roundMoney(proceeds),
+      pnlUsd: roundMoney(totalPnl),
+      pnlPct: pos.costUsd > 0 ? Math.round((totalPnl / pos.costUsd) * 10000) / 100 : 0,
+      feesUsd: Math.round(((pos.entryFeeUsd ?? 0) + mp.exitFeesUsd + f.fee) * 10000) / 10000,
+      exitType: eventType,
+      note: mp.note,
+      exitNote: note,
+      partials: mp.partials,
+      holdMs: now - pos.openedAt,
+    };
+    this.state.grokJournal = [...(this.state.grokJournal ?? []), rec].slice(-500);
+    this.dirty = true;
+    return { action: "close", exitType: eventType, symbol: pos.symbol, fillPrice: f.fill, proceedsUsd: roundMoney(f.net), pnlUsd: roundMoney(totalPnl), feeUsd: f.fee, trade: rec };
+  }
+
+  /** Hard safety stop / take-profit / trailing set per manual order; runs on every tick. */
+  private manageManualSafety(): void {
+    const pos = this.state.position;
+    if (!pos || pos.strategy !== "grok-manual" || !pos.manual || !(this.lastPrice > 0)) return;
+    if (this.candidate && this.candidate.pairAddress !== pos.pairAddress) return;
+    const mp = pos.manual;
+    const price = this.lastPrice;
+    pos.peakPrice = Math.max(pos.peakPrice, price);
+    if (mp.trailPct != null && pos.peakPrice > pos.entryPrice) {
+      pos.trailPrice = pos.peakPrice * (1 - mp.trailPct / 100);
+    }
+    let type: DeskEvent["type"] | null = null;
+    let side: "STOP" | "TRAIL" | "SELL" = "SELL";
+    let label = "";
+    if (price <= pos.stopPrice) {
+      type = "stop_exit";
+      side = "STOP";
+      label = "Safety stop -" + mp.stopPct + "% hit:";
+    } else if (mp.takeProfitPrice != null && price >= mp.takeProfitPrice) {
+      type = "tp2_exit";
+      label = "Safety take-profit +" + mp.takeProfitPct + "% hit:";
+    } else if (pos.trailPrice != null && price <= pos.trailPrice && (!mp.takeProfitPrice || pos.trailPrice > pos.entryPrice * 0)) {
+      type = "trail_exit";
+      side = "TRAIL";
+      label = "Safety trailing stop " + mp.trailPct + "% hit:";
+    }
+    if (!type) return;
+    this.closeManual(pos, price, type, side, "", label + " SELL");
+    this.scheduleChangeSave();
+  }
+
+  grokJournal(since: number): Record<string, unknown> {
+    const all = this.state.grokJournal ?? [];
+    const trades = all.filter((t) => t.closedAt > since);
+    const wins = trades.filter((t) => t.pnlUsd > 0).length;
+    const pnl = trades.reduce((s, t) => s + t.pnlUsd, 0);
+    return {
+      ok: true,
+      since,
+      serverTime: Date.now(),
+      mode: this.isManual() ? "manual" : "auto",
+      wallet: { cash: roundMoney(this.state.cash), equity: roundMoney(this.equity()), netPnl: roundMoney(this.equity() - START_EQUITY) },
+      openPosition: this.grokPositionView(),
+      summary: {
+        closedTrades: trades.length,
+        wins,
+        losses: trades.filter((t) => t.pnlUsd < 0).length,
+        winRatePct: trades.length ? Math.round((wins / trades.length) * 1000) / 10 : 0,
+        pnlUsd: roundMoney(pnl),
+        feesUsd: Math.round(trades.reduce((s, t) => s + t.feesUsd, 0) * 10000) / 10000,
+      },
+      trades,
+    };
+  }
+
   private persistable(): PersistedState {
     return {
       startedAt: this.state.startedAt,
@@ -1488,6 +2202,8 @@ export class DeskEngine {
       cooldownUntil: this.state.cooldownUntil,
       migrations: this.state.migrations,
       archive: this.state.archive,
+      mode: this.state.mode,
+      grokJournal: (this.state.grokJournal ?? []).slice(-500),
     };
   }
 

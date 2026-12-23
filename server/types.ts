@@ -112,6 +112,8 @@ export interface DeskEvent {
     | "mss_exit"
     | "time_exit"
     | "emergency_exit"
+    | "manual_exit"
+    | "tp2_exit"
     | "scan"
     | "info";
   symbol: string;
@@ -170,7 +172,9 @@ export interface Position {
   targetPrice?: number;
   initialRiskUsd?: number;
   initialLiquidityUsd?: number;
-  strategy?: "smc-pumpyear" | "legacy-handoff";
+  strategy?: "smc-pumpyear" | "legacy-handoff" | "grok-manual";
+  // Grok manual-trade safety levels (only for strategy "grok-manual")
+  manual?: ManualPlan;
 }
 
 export interface Candidate {
@@ -258,6 +262,43 @@ export interface PersistedState {
   migrations?: Record<string, boolean>;
   // Pre-reset history kept for reference (not shown on the dashboard)
   archive?: Record<string, unknown>;
+  // "manual" = Grok Bot trades via /api/grok/*; the automatic engine never opens or exits positions
+  mode?: "auto" | "manual";
+  grokJournal?: GrokClosedTrade[];
+}
+
+export interface ManualPlan {
+  stopPct: number;
+  takeProfitPct: number | null;
+  trailPct: number | null;
+  note: string;
+  takeProfitPrice: number | null;
+  realizedPnlUsd: number;
+  proceedsUsd: number;
+  exitFeesUsd: number;
+  partials: Array<{ ts: number; fraction: number; price: number; proceedsUsd: number; pnlUsd: number; note: string }>;
+}
+
+export interface GrokClosedTrade {
+  id: string;
+  symbol: string;
+  address: string;
+  pairAddress: string;
+  dexId: string;
+  openedAt: number;
+  closedAt: number;
+  entryPrice: number;
+  exitPrice: number;
+  costUsd: number;
+  proceedsUsd: number;
+  pnlUsd: number;
+  pnlPct: number;
+  feesUsd: number;
+  exitType: string;
+  note: string;
+  exitNote: string;
+  partials: ManualPlan["partials"];
+  holdMs: number;
 }
 
 export interface BookLevel {
