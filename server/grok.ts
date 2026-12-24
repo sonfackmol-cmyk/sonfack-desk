@@ -139,3 +139,26 @@ export async function dexPairsByToken(address: string): Promise<{ pairAddress: s
 }
 
 export type { Candidate };
+
+/**
+ * Fetch the latest DexScreener price of one exact pair, bypassing the 20 s cache.
+ * Returns null when DexScreener cannot be reached or does not list this pair.
+ */
+export async function dexPairFresh(
+  pairAddress: string,
+): Promise<{ pairAddress: string; priceUsd: number | null; liquidityUsd: number | null; at: number } | null> {
+  try {
+    const payload = (await fetchJson("https://api.dexscreener.com/latest/dex/pairs/solana/" + encodeURIComponent(pairAddress))) as {
+      pairs?: DexPairFull[] | null;
+      pair?: DexPairFull | null;
+    };
+    const pairs = payload.pairs ?? (payload.pair ? [payload.pair] : []);
+    const p = pairs.find((x) => x.pairAddress === pairAddress);
+    if (!p) return null;
+    const extra = toExtra(p);
+    extras.set(pairAddress, extra);
+    return { pairAddress, priceUsd: extra.priceUsd, liquidityUsd: extra.liquidityUsd, at: extra.at };
+  } catch {
+    return null;
+  }
+}

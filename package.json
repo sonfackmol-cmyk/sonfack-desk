@@ -10,7 +10,7 @@
     "start": "tsx server/index.ts",
     "dev": "tsx server/index.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
-    "test": "node --import tsx --test server/strategy.test.ts server/priceGuard.test.ts server/candleCoverage.test.ts"
+    "test": "node --import tsx --test server/strategy.test.ts server/priceGuard.test.ts server/candleCoverage.test.ts server/buyGuard.test.ts"
   },
   "engines": {
     "node": ">=20"

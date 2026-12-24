@@ -57,6 +57,8 @@ export interface RiskInput {
   emergencyMode: boolean;
   cooldownUntil: number;
   now?: number;
+  /** Manual (Grok) mode: the 2% daily max-loss limit is disabled (owner request 2026-12-23). */
+  ignoreDailyLossLimit?: boolean;
 }
 
 export interface RiskAssessment {
@@ -125,7 +127,7 @@ export function runRisk(input: RiskInput, cfg: RiskConfig = DEFAULT_RISK_CONFIG)
   if (input.openPosition && cfg.maxSimultaneousPositions <= 1) {
     return reject("RISK_REJECTED: max simultaneous positions (1) already open (" + input.openPosition.symbol + ")");
   }
-  if (dailyLossPct >= cfg.maxDailyLossPct) {
+  if (dailyLossPct >= cfg.maxDailyLossPct && !input.ignoreDailyLossLimit) {
     return reject(
       "RISK_REJECTED: max daily loss 2% reached (" + (dailyLossPct * 100).toFixed(2) + "%)",
     );

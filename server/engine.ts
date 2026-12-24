@@ -33,7 +33,8 @@ import type {
   Tag,
   TradeRecord,
 } from "./types.ts";
-import { dexExtras, dexPairByAddress, dexPairsByToken } from "./grok.ts";
+import { dexExtras, dexPairByAddress, dexPairFresh, dexPairsByToken } from "./grok.ts";
+import { checkBuyPrice } from "./buyGuard.ts";
 import {
   PRICE_CONFIRMED_MAX_AGE_MS,
   candlesDisagreeWithDex,
@@ -1043,8 +1044,16 @@ export class DeskEngine {
       consecutiveLosses: this.state.consecutiveLosses ?? 0,
       emergencyMode: Boolean(this.state.emergencyMode),
       cooldownUntil: this.state.cooldownUntil ?? 0,
+      ignoreDailyLossLimit: this.isManual(),
     });
     this.lastRisk = risk;
+    if (this.isManual()) {
+      const dBase = Math.max(1, this.state.dailyStartEquity ?? START_EQUITY);
+      const dLoss = (Math.max(0, dBase - this.equity()) / dBase) * 100;
+      if (dLoss >= DEFAULT_RISK_CONFIG.maxDailyLossPct * 100) {
+        this.log("RISK", "Daily loss " + dLoss.toFixed(2) + "% is above 2%, but the daily max-loss limit is disabled in GROK MANUEL mode (owner request): not blocking.");
+      }
+    }
     this.recordAgentTask(
       "RISK",
       enriched.symbol,
@@ -2130,9 +2139,45 @@ export class DeskEngine {
 
     const resolved = await this.resolvePair(pairAddress, address);
     if (!resolved) return { status: 404, body: { ok: false, error: "pair not found on live Solana feeds" } };
-    const { price: live, candidate: c } = await this.livePriceOf(resolved);
-    if (!(live > 0)) return { status: 503, body: { ok: false, error: "no fresh live price for " + resolved.symbol } };
+    const expectedRaw = body.expectedPrice ?? body.expectedPriceUsd;
+    const expectedPrice = expectedRaw == null ? null : Number(expectedRaw);
+    if (expectedPrice != null && !(expectedPrice > 0)) return { status: 400, body: { ok: false, error: "expectedPrice must be > 0" } };
+    const dryRun = body.dryRun === true;
+    // Always fetch a fresh DexScreener price of this exact pair at buy time; never fill on a cached/stale price.
+    const fresh = await dexPairFresh(resolved.pairAddress);
+    const confirmed =
+      this.lastPricePair && this.lastPrice > 0 && this.lastPriceConfirmedAt > 0
+        ? { pair: this.lastPricePair, price: this.lastPrice, at: this.lastPriceConfirmedAt }
+        : null;
+    const verdict = checkBuyPrice({
+      pair: resolved.pairAddress,
+      fresh: fresh && fresh.priceUsd ? { pair: fresh.pairAddress, price: fresh.priceUsd, at: fresh.at, source: "dexscreener" } : null,
+      expectedPrice,
+      confirmed,
+      now: Date.now(),
+    });
+    const priceCheck = {
+      freshPrice: fresh?.priceUsd ?? null,
+      priceAgeMs: verdict.priceAgeMs ?? (fresh ? Date.now() - fresh.at : null),
+      expectedPrice,
+      reference: verdict.reference ?? null,
+      maxAgeMs: 20000,
+      maxDeviationPct: 3,
+    };
+    if (!verdict.ok) {
+      this.log("RISK", "GROK MANUAL BUY refused " + resolved.symbol + ": " + verdict.error);
+      return { status: verdict.status, body: { ok: false, error: verdict.error, symbol: resolved.symbol, pairAddress: resolved.pairAddress, priceCheck, dryRun } };
+    }
+    const live = fresh!.priceUsd!;
+    const c: Candidate = {
+      ...resolved,
+      priceUsd: live,
+      liquidityUsd: fresh?.liquidityUsd && fresh.liquidityUsd > 0 ? fresh.liquidityUsd : resolved.liquidityUsd,
+    };
     if (this.state.position) return { status: 409, body: { ok: false, error: "a position was opened meanwhile" } };
+    if (dryRun) {
+      return { status: 200, body: { ok: true, dryRun: true, wouldFill: true, symbol: c.symbol, pairAddress: c.pairAddress, livePrice: live, priceCheck, note: "dry run: nothing filled" } };
+    }
 
     const f = this.manualBuyFill(live, usd, c.liquidityUsd);
     const qty = Math.max(0.01, usd - f.fee) / f.fill;
