@@ -265,7 +265,7 @@ export class ScalperFeed {
       last.v += 1;
     } else if (!last || minute > last.t) {
       list.push({ t: minute, o: last ? last.c : price, h: price, l: price, c: price, v: 1 });
-      if (list.length > 120) list.splice(0, list.length - 120);
+      if (list.length > 240) list.splice(0, list.length - 240);
     }
     this.candles.set(symbol, list);
   }
@@ -275,12 +275,12 @@ export class ScalperFeed {
     for (const spec of INSTRUMENTS) {
       if (this.stopped) return;
       if (this.historyLoaded.has(spec.symbol)) continue;
-      const bars = await this.fetchTv1mBars(spec.tvSymbol, 60);
+      const bars = await this.fetchTv1mBars(spec.tvSymbol, 150);
       if (bars.length >= 10) {
         this.candles.set(spec.symbol, bars);
         this.historyLoaded.add(spec.symbol);
       } else if (spec.tvFallback) {
-        const fb = await this.fetchTv1mBars(spec.tvFallback, 60);
+        const fb = await this.fetchTv1mBars(spec.tvFallback, 150);
         if (fb.length >= 10) {
           this.candles.set(spec.symbol, fb);
           this.historyLoaded.add(spec.symbol);

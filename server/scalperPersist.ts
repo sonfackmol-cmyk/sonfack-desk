@@ -8,6 +8,7 @@ const DATA_DIR = path.resolve(process.cwd(), "data");
 const STATE_PATH = path.join(DATA_DIR, "scalper-state.json");
 const ROW_ID = "main";
 const MIGRATION_FLAG = "scalperReset100_20261224";
+const RANGE_RESET_FLAG = "rangeReset100_20261224";
 
 export interface PersistenceStatus {
   backend: "postgres" | "file";
@@ -73,7 +74,7 @@ export function defaultScalperState(now = Date.now()): ScalperPersistedState {
       },
     ],
     events: [],
-    migrations: { [MIGRATION_FLAG]: true },
+    migrations: { [MIGRATION_FLAG]: true, [RANGE_RESET_FLAG]: true },
   };
 }
 
@@ -100,7 +101,7 @@ export function migrateToScalperState(raw: Record<string, unknown> | null, now =
       flows: Array.isArray(raw.flows) ? raw.flows.slice(-100) : [],
     };
     const fresh = defaultScalperState(now);
-    fresh.migrations = { ...migs, [MIGRATION_FLAG]: true };
+    fresh.migrations = { ...migs, [MIGRATION_FLAG]: true, [RANGE_RESET_FLAG]: true };
     fresh.archivedMemecoin = archivedMemecoin;
     fresh.logs.unshift({
       ts: now,
@@ -109,6 +110,51 @@ export function migrateToScalperState(raw: Record<string, unknown> | null, now =
     });
     return { state: fresh, migrated: true };
   }
+  if (!migs[RANGE_RESET_FLAG]) {
+    // One-shot rangeReset100_20261224: archive the momentum-scalper session, reset demo balance to exactly $100.
+    const prev = raw as Partial<ScalperPersistedState>;
+    const openPos = prev.position ?? null;
+    const archivedMomentumScalper = {
+      archivedAt: new Date(now).toISOString(),
+      reason: "Passage au scalping en RANGE uniquement : session scalper momentum (depuis 11h16 KWT) archivée, solde démo réinitialisé à 100,00 $",
+      cash: prev.cash ?? null,
+      startedAt: prev.startedAt ?? null,
+      startEquity: prev.startEquity ?? null,
+      dailyRealizedPnl: prev.dailyRealizedPnl ?? null,
+      entries: prev.entries ?? 0,
+      exits: prev.exits ?? 0,
+      wins: prev.wins ?? 0,
+      losses: prev.losses ?? 0,
+      // open position closed by the reset (not carried over), kept here for the record
+      openPositionClosedByReset: openPos
+        ? { ...openPos, closedByResetAt: now, realizedInArchiveUsd: typeof openPos.pnlUsd === "number" ? openPos.pnlUsd : 0 }
+        : null,
+      trades: Array.isArray(prev.trades) ? prev.trades : [],
+      flows: Array.isArray(prev.flows) ? prev.flows : [],
+      logs: Array.isArray(prev.logs) ? prev.logs : [],
+      events: Array.isArray(prev.events) ? prev.events : [],
+    };
+    const fresh = defaultScalperState(now);
+    fresh.cash = 100;
+    fresh.startEquity = 100;
+    fresh.dailyStartEquity = 100;
+    fresh.dailyRealizedPnl = 0;
+    fresh.dailyTargetReached = false;
+    fresh.dailyKuwaitDate = kuwaitDateStr(now);
+    fresh.position = null;
+    fresh.paused = Boolean(prev.paused);
+    fresh.migrations = { ...migs, [MIGRATION_FLAG]: true, [RANGE_RESET_FLAG]: true };
+    if (prev.archivedMemecoin) fresh.archivedMemecoin = prev.archivedMemecoin;
+    fresh.archivedMomentumScalper = archivedMomentumScalper;
+    fresh.flows[0].note = "Compte démo réinitialisé à 100,00 $ · Stratégie scalping en RANGE uniquement";
+    fresh.logs.unshift({
+      ts: now,
+      agent: "JOURNAL",
+      action: "Migration " + RANGE_RESET_FLAG + " appliquée : session scalper momentum archivée" + (openPos ? " (position " + openPos.direction + " " + openPos.symbol + " clôturée par la réinitialisation)" : "") + ", solde démo réinitialisé à 100,00 $, compteur journalier +32 $ remis à zéro.",
+    });
+    return { state: fresh, migrated: true };
+  }
+
   // Already migrated: restore scalper state safely
   const base = defaultScalperState(typeof raw.startedAt === "number" ? raw.startedAt : now);
   const restored: ScalperPersistedState = {

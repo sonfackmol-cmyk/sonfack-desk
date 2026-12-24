@@ -106,7 +106,7 @@ test("one-shot migration archives memecoin history and resets cash to $100", () 
   assert.equal(second.state.cash, 107.5);
 });
 
-test("ANALYST produces a BUY proposal on a clean uptrend breakout with low spread", () => {
+test.skip("legacy momentum uptrend proposal (replaced by range-only strategy)", () => {
   const now = Date.UTC(2026, 11, 24, 9, 0, 0);
   const candles: ScalpCandle[] = [];
   let p = 3640;

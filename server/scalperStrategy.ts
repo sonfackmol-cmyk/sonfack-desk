@@ -1,11 +1,20 @@
 import { INSTRUMENTS, isTickFreshForTrading, usdPerPriceUnit } from "./scalperGuard.ts";
-import type { AnalystProposal, InstrumentSpec, LiveTick, ScalpCandle, SymbolScanRow, TradeDirection } from "./scalperTypes.ts";
+import {
+  RANGE_MAX_HOLD_SEC,
+  assessRange,
+  closedCandles,
+  liveBreakout,
+  planRangeTrade,
+  zoneSignal,
+  type DetectedRange,
+} from "./scalperRange.ts";
+import type { AnalystProposal, InstrumentSpec, LiveTick, RangeView, ScalpCandle, SymbolScanRow, TradeDirection } from "./scalperTypes.ts";
 
 export const SCALP_TARGET_USD = 1.75;
 export const SCALP_STOP_USD = 1.75;
 export const SCALP_BREAKEVEN_TRIGGER_USD = 1.10;
 export const SCALP_BREAKEVEN_LOCK_USD = 0.15;
-export const SCALP_MAX_HOLD_SEC = 150; // 2m30s
+export const SCALP_MAX_HOLD_SEC = 150; // legacy positions only
 export const SCALP_MIN_SCORE = 62;
 
 export function computeEma(values: number[], period: number): number[] {
@@ -51,12 +60,39 @@ export function computeAtr(candles: ScalpCandle[], period = 10): number {
 export interface ScanEvaluation {
   row: SymbolScanRow;
   proposal: AnalystProposal | null;
+  range: DetectedRange | null;
+  state: "RANGE" | "TREND" | "BREAKOUT" | "NODATA";
+  brokenAt?: number;
 }
 
+export interface RangeContext {
+  blockedAfter: number | null;
+  active: DetectedRange | null;
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+export function rangeView(state: RangeAssessmentState, r: DetectedRange | null): RangeView {
+  return {
+    state,
+    rangeStart: r?.rangeStart ?? null,
+    top: r?.top ?? null,
+    bottom: r?.bottom ?? null,
+    mid: r?.mid ?? null,
+    bars: r?.bars ?? 0,
+    topTouches: r?.topTouches ?? 0,
+    bottomTouches: r?.bottomTouches ?? 0,
+  };
+}
+type RangeAssessmentState = "RANGE" | "TREND" | "BREAKOUT" | "NODATA";
+
 /**
- * ANALYST agent evaluation for one instrument on real 1-minute candles + live bid/ask.
- * Strategy: EMA 9/21 trend alignment + 1m breakout / pullback-continuation + RSI 7 filter
- * + strict spread-to-volatility (ATR) gate so we only scalp instruments actually moving right now.
+ * ANALYSTE — RANGE-ONLY evaluation of one instrument on closed real 1m candles + live bid/ask.
+ * Replaces the EMA/momentum breakout entries. Proposes a trade only when:
+ *  - a range is detected (multiple rotations, flat slope, low efficiency, small drift),
+ *  - the range was not broken (live tick beyond edge + buffer => CASSURE),
+ *  - price is in the bottom 20% (BUY) or top 20% (SELL) with a rejection sign,
+ *  - the range is wide enough vs spread and the lot can be sized for ≈ +$1.75 to the middle.
  */
 export function evaluateInstrument(
   spec: InstrumentSpec,
@@ -66,6 +102,7 @@ export function evaluateInstrument(
   activeSymbol: string | null,
   cooldownUntilMap: Map<string, number>,
   nowMs = Date.now(),
+  ctx: RangeContext = { blockedAfter: null, active: null },
 ): ScanEvaluation {
   const fresh = isTickFreshForTrading(spec, tick, nowMs);
   const perUnit = usdPerPriceUnit(spec, rates);
@@ -73,28 +110,33 @@ export function evaluateInstrument(
   const ask = tick?.ask ?? 0;
   const mid = tick?.mid ?? 0;
   const spread = tick?.spread ?? 0;
-  const spreadUsd = Math.round(spread * perUnit * 100) / 100;
+  const spreadUsd = round2(spread * perUnit);
   const ageSec = tick ? Math.max(0, Math.round((nowMs - tick.ts) / 1000)) : 9999;
-
   const closes = candles.map((c) => c.c);
-  if (mid > 0 && (closes.length === 0 || Math.abs(closes[closes.length - 1] - mid) > 0)) {
-    closes[closes.length - 1] = mid;
-  }
   const changePct =
-    closes.length >= 2 && closes[0] > 0
-      ? Math.round(((closes[closes.length - 1] - closes[0]) / closes[0]) * 10000) / 100
-      : 0;
-
+    closes.length >= 2 && closes[0] > 0 ? Math.round(((closes[closes.length - 1] - closes[0]) / closes[0]) * 10000) / 100 : 0;
   const emaFastArr = computeEma(closes, 9);
   const emaSlowArr = computeEma(closes, 21);
   const emaFast = emaFastArr[emaFastArr.length - 1] ?? mid;
   const emaSlow = emaSlowArr[emaSlowArr.length - 1] ?? mid;
   const rsi = computeRsi(closes, 7);
-  const atrPrice = computeAtr(candles, 10);
-  const atrUsd = Math.round(atrPrice * perUnit * 100) / 100;
+  const atrUsd = round2(computeAtr(candles, 10) * perUnit);
+  const trend: "UP" | "DOWN" | "FLAT" = emaFast > emaSlow * 1.00002 ? "UP" : emaFast < emaSlow * 0.99998 ? "DOWN" : "FLAT";
 
-  const trend: "UP" | "DOWN" | "FLAT" =
-    emaFast > emaSlow * 1.00002 ? "UP" : emaFast < emaSlow * 0.99998 ? "DOWN" : "FLAT";
+  const closed = closedCandles(candles, nowMs);
+  const assess = assessRange(closed, { blockedAfter: ctx.blockedAfter, active: ctx.active, spread });
+  let state = assess.state;
+  let range = assess.range;
+  let brokenAt = assess.brokenAt;
+
+  // Live-tick breakout of a detected range (Mol: detect on live price, no waiting for close).
+  if (state === "RANGE" && range && mid > 0 && liveBreakout(range, mid, spread)) {
+    brokenAt = closed.length ? closed[closed.length - 1].t : nowMs;
+    state = "BREAKOUT";
+    range = null;
+  }
+  const rangeState: SymbolScanRow["rangeState"] =
+    state === "RANGE" ? "EN RANGE" : state === "BREAKOUT" ? "CASSURE" : state === "TREND" ? "TENDANCE" : "—";
 
   const makeRow = (
     statusLabel: string,
@@ -126,101 +168,78 @@ export function evaluateInstrument(
     atrUsd,
     reason,
     candlesCount: candles.length,
+    rangeState: fresh.open ? rangeState : "—",
+    range: rangeView(state, range),
   });
 
-  if (!fresh.open || !tick) {
-    return { row: makeRow("FERMÉ", false, null, 0, fresh.reason ?? "Marché fermé"), proposal: null };
-  }
-  if (candles.length < 15) {
-    return { row: makeRow("CHARG.", false, null, 15, `Historique 1m en cours (${candles.length}/15)`), proposal: null };
+  const done = (row: SymbolScanRow, proposal: AnalystProposal | null): ScanEvaluation => ({ row, proposal, range, state, brokenAt });
+
+  if (!fresh.open || !tick) return done(makeRow("FERMÉ", false, null, 0, fresh.reason ?? "Marché fermé"), null);
+  if (state !== "RANGE" || !range) {
+    const label = state === "BREAKOUT" ? "CASSURE" : state === "NODATA" ? "CHARG." : "TENDANCE";
+    return done(makeRow(label, false, null, state === "BREAKOUT" ? 5 : 10, assess.reason), null);
   }
   if (spreadUsd > spec.maxSpreadUsd) {
-    return {
-      row: makeRow("SPREAD", false, null, 20, `Spread trop large ($${spreadUsd.toFixed(2)} > $${spec.maxSpreadUsd.toFixed(2)})`),
-      proposal: null,
-    };
+    return done(makeRow("SPREAD", false, null, 20, "Spread trop large ($" + spreadUsd.toFixed(2) + ")"), null);
   }
-  // Volatility gate: 1-minute ATR must be meaningful enough to reach $1.75 in 1–3 min and beat spread
-  const minAtrUsd = Math.max(0.45, spreadUsd * 2.2);
-  if (atrUsd < minAtrUsd) {
-    return {
-      row: makeRow("CALME", false, null, 28, `Volatilité 1m faible (ATR $${atrUsd.toFixed(2)} < $${minAtrUsd.toFixed(2)})`),
-      proposal: null,
-    };
-  }
-
   const cdUntil = cooldownUntilMap.get(spec.symbol) ?? 0;
   if (nowMs < cdUntil) {
-    const rem = Math.ceil((cdUntil - nowMs) / 1000);
-    return { row: makeRow("PAUSE", false, null, 30, `Cooldown post-trade (${rem}s)`), proposal: null };
+    return done(makeRow("EN RANGE", true, null, 30, "Pause post-trade (" + Math.ceil((cdUntil - nowMs) / 1000) + "s)"), null);
   }
 
-  // Evaluate BUY vs SELL setup
-  const prev3 = candles.slice(-4, -1);
-  const lastCandle = candles[candles.length - 1];
-  const prevCandle = candles[candles.length - 2];
-  const high3 = Math.max(...prev3.map((c) => c.h));
-  const low3 = Math.min(...prev3.map((c) => c.l));
-  const emaSlopeUp = emaFastArr.length >= 3 && emaFastArr[emaFastArr.length - 1] > emaFastArr[emaFastArr.length - 3];
-  const emaSlopeDown = emaFastArr.length >= 3 && emaFastArr[emaFastArr.length - 1] < emaFastArr[emaFastArr.length - 3];
+  const z = zoneSignal(range, mid, closed);
+  if (!z.direction) {
+    return done(makeRow("EN RANGE", true, null, 40, z.why + " · " + assess.reason), null);
+  }
+  const direction = z.direction;
+  const entry = direction === "BUY" ? ask : bid;
+  const plan = planRangeTrade(range, direction, entry, spread, spec.lotSize, perUnit);
+  if (!plan.ok) {
+    return done(makeRow("EN RANGE", true, direction, 45, (plan.why ?? "plan refusé") + " · " + z.why), null);
+  }
+  const edge: "BAS" | "HAUT" = direction === "BUY" ? "BAS" : "HAUT";
+  const edgeTxt = edge === "BAS" ? "joue le BAS du range" : "joue le HAUT du range";
+  const d = spec.decimals;
+  const score = Math.min(100, Math.round(55 + range.topTouches * 4 + range.bottomTouches * 4 + (1 - range.efficiency) * 15));
+  const reason =
+    edgeTxt + " · " + z.why + " · range " + range.bottom.toFixed(d) + " – " + range.top.toFixed(d) +
+    " · cible milieu " + range.mid.toFixed(d) + " (+" + plan.targetUsd.toFixed(2) + " $) · " + plan.lotSize + " lot";
 
-  let buyScore = 0;
-  const buyReasons: string[] = [];
-  if (trend === "UP") { buyScore += 28; buyReasons.push("EMA9>EMA21"); }
-  if (emaSlopeUp) { buyScore += 12; buyReasons.push("pente haussière"); }
-  if (mid > lastCandle.o && mid >= prevCandle.c) { buyScore += 18; buyReasons.push("impulsion 1m+"); }
-  if (mid >= high3 - atrPrice * 0.15) { buyScore += 16; buyReasons.push("cassure micro-haut"); }
-  if (rsi >= 48 && rsi <= 72) { buyScore += 14; buyReasons.push(`RSI ${rsi}`); }
-  else if (rsi > 78) { buyScore -= 18; }
-  if (atrUsd >= spreadUsd * 4) { buyScore += 10; buyReasons.push("ratio ATR/spread fort"); }
-
-  let sellScore = 0;
-  const sellReasons: string[] = [];
-  if (trend === "DOWN") { sellScore += 28; sellReasons.push("EMA9<EMA21"); }
-  if (emaSlopeDown) { sellScore += 12; sellReasons.push("pente baissière"); }
-  if (mid < lastCandle.o && mid <= prevCandle.c) { sellScore += 18; sellReasons.push("impulsion 1m-"); }
-  if (mid <= low3 + atrPrice * 0.15) { sellScore += 16; sellReasons.push("cassure micro-bas"); }
-  if (rsi <= 52 && rsi >= 28) { sellScore += 14; sellReasons.push(`RSI ${rsi}`); }
-  else if (rsi < 22) { sellScore -= 18; }
-  if (atrUsd >= spreadUsd * 4) { sellScore += 10; sellReasons.push("ratio ATR/spread fort"); }
-
-  const direction: TradeDirection = buyScore >= sellScore ? "BUY" : "SELL";
-  const score = Math.max(0, Math.min(100, direction === "BUY" ? buyScore : sellScore));
-  const reason = (direction === "BUY" ? buyReasons : sellReasons).join(" · ") || "Observation";
-
-  const ready = score >= SCALP_MIN_SCORE;
-  const proposal: AnalystProposal | null = ready
-    ? {
-        symbol: spec.symbol,
-        label: spec.label,
-        direction,
-        score,
-        reason,
-        entryRef: direction === "BUY" ? ask : bid,
-        bid,
-        ask,
-        spreadUsd,
-        atrUsd,
-        emaFast,
-        emaSlow,
-        rsi,
-        targetUsd: SCALP_TARGET_USD,
-        stopUsd: SCALP_STOP_USD,
-        preparedAt: nowMs,
-        valid: true,
-        statusText: activeSymbol
-          ? `Prêt dès clôture ${activeSymbol}`
-          : `Signal ${direction} validé (${score}/100)`,
-      }
-    : null;
-
-  return {
-    row: makeRow(ready ? "PRÊT" : "LIVE", true, direction, score, reason),
-    proposal,
+  const proposal: AnalystProposal = {
+    symbol: spec.symbol,
+    label: spec.label,
+    direction,
+    score,
+    reason,
+    entryRef: entry,
+    bid,
+    ask,
+    spreadUsd,
+    atrUsd,
+    emaFast,
+    emaSlow,
+    rsi,
+    targetUsd: plan.targetUsd,
+    stopUsd: plan.stopUsd,
+    preparedAt: nowMs,
+    valid: true,
+    statusText: activeSymbol ? "Prêt dès clôture " + activeSymbol : "Signal " + direction + " " + edgeTxt,
+    edge,
+    rangeTop: range.top,
+    rangeBottom: range.bottom,
+    rangeMid: range.mid,
+    rangeStart: range.rangeStart,
+    rangeAtr: range.atr,
+    lotSize: plan.lotSize,
+    lotMult: plan.lotMult,
+    stopPrice: plan.stopPrice,
+    targetPrice: plan.targetPrice,
   };
+  void RANGE_MAX_HOLD_SEC;
+  return done(makeRow("PRÊT", true, direction, score, reason), proposal);
 }
 
-/** Run ANALYST across all 8 instruments and pick the best next proposal. */
+/** Run ANALYSTE across all instruments and pick the best next range proposal. */
 export function runAnalystScan(
   getTick: (symbol: string) => LiveTick | null,
   getCandles: (symbol: string) => ScalpCandle[],
@@ -228,30 +247,21 @@ export function runAnalystScan(
   activeSymbol: string | null,
   cooldownUntilMap: Map<string, number>,
   nowMs = Date.now(),
-): { rows: SymbolScanRow[]; bestProposal: AnalystProposal | null } {
+  getCtx: (symbol: string) => RangeContext = () => ({ blockedAfter: null, active: null }),
+): { rows: SymbolScanRow[]; bestProposal: AnalystProposal | null; evals: Map<string, ScanEvaluation> } {
   const rows: SymbolScanRow[] = [];
   const proposals: AnalystProposal[] = [];
-
+  const evals = new Map<string, ScanEvaluation>();
   for (const spec of INSTRUMENTS) {
-    const ev = evaluateInstrument(
-      spec,
-      getTick(spec.symbol),
-      getCandles(spec.symbol),
-      rates,
-      activeSymbol,
-      cooldownUntilMap,
-      nowMs,
-    );
+    const ev = evaluateInstrument(spec, getTick(spec.symbol), getCandles(spec.symbol), rates, activeSymbol, cooldownUntilMap, nowMs, getCtx(spec.symbol));
     rows.push(ev.row);
+    evals.set(spec.symbol, ev);
     if (ev.proposal) proposals.push(ev.proposal);
   }
-
-  // Prefer non-active symbol when a position is open so the analyst prepares the NEXT rotation seamlessly
   proposals.sort((a, b) => {
     const aActive = a.symbol === activeSymbol ? -8 : 0;
     const bActive = b.symbol === activeSymbol ? -8 : 0;
     return b.score + bActive - (a.score + aActive);
   });
-
-  return { rows, bestProposal: proposals[0] ?? null };
+  return { rows, bestProposal: proposals[0] ?? null, evals };
 }

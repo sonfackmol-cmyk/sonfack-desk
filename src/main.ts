@@ -139,7 +139,7 @@ app.innerHTML = `
         <div class="position-hud hidden" id="positionHud">
           <div class="pos-chip pnl" id="posPnlChip">P&amp;L +0,00 $</div>
           <div class="pos-chip entry" id="posEntryChip">ENTRÉE —</div>
-          <div class="pos-chip half" id="posTpChip">TP +1,75 $</div>
+          <div class="pos-chip half" id="posTpChip">TP milieu</div>
           <div class="pos-chip trail" id="posSlChip">SL -1,75 $ · 0s / 150s</div>
         </div>
 
@@ -298,7 +298,7 @@ function renderPairs(s: ScalperSnapshot): void {
           <div class="pair-badge" style="--c:${sym.color}">${sym.symbol.slice(0, 1)}</div>
           <div class="pair-info">
             <div class="pair-sym">${sym.symbol}</div>
-            <div class="pair-status ${stCls}">${sym.marketOpen ? fmtPrice(sym.mid, sym.decimals) : "FERMÉ"} · ${sym.statusLabel}</div>
+            <div class="pair-status ${stCls}">${sym.marketOpen ? `${fmtPrice(sym.mid, sym.decimals)} · ${sym.rangeState && sym.rangeState !== "—" ? sym.rangeState : sym.statusLabel}${sym.statusLabel === "PRÊT" ? " · PRÊT" : ""}` : "FERMÉ"}</div>
           </div>
         </button>`;
     })
@@ -319,9 +319,14 @@ function renderFooterStrip(s: ScalperSnapshot): void {
   }
   if (activeTab === "rules") {
     el.innerHTML = `
-      <div class="fstat"><label>Cible / Stop</label><strong class="mint">+1,75 $ / -1,75 $</strong></div>
+      <div class="fstat"><label>Stratégie</label><strong class="mint">Scalping en RANGE uniquement</strong></div>
+      <div class="fstat"><label>Détection range</label><strong>20–60 bougies 1m · ≥2 touches haut et bas</strong></div>
+      <div class="fstat"><label>Entrées</label><strong>ACHAT 20 % bas · VENTE 20 % haut (rejet)</strong></div>
+      <div class="fstat"><label>Cible</label><strong class="mint">Milieu du range (≈ +1,50–2,00 $)</strong></div>
+      <div class="fstat"><label>Stop</label><strong>Hors du bord joué + tampon ATR + spread</strong></div>
+      <div class="fstat"><label>Cassure</label><strong class="mint">CASSURE : clôture immédiate (gain ou perte), symbole bloqué</strong></div>
       <div class="fstat"><label>Break-even</label><strong>+0,15 $ dès +1,10 $</strong></div>
-      <div class="fstat"><label>Sortie Temps</label><strong>2 min 30 s max</strong></div>
+      <div class="fstat"><label>Sortie Temps</label><strong>5 min max</strong></div>
       <div class="fstat"><label>Objectif Jour</label><strong class="mint">+32,00 $ (Koweït)</strong></div>
       <div class="fstat"><label>Limite Perte Jour</label><strong>Désactivée</strong></div>
       <div class="fstat"><label>Garde-fou Ticks</label><strong class="mint">Actif (${s.feed.guardRejects} rejetés)</strong></div>`;
@@ -349,6 +354,10 @@ function renderFooterStrip(s: ScalperSnapshot): void {
   }
 }
 
+function motifLabel(r: string): string {
+  return r === "CASSURE" ? "CASSURE" : r === "TP" ? "TP" : r === "SL" ? "SL" : r === "BE" ? "BE" : r === "TIME" ? "TEMPS" : r;
+}
+
 function renderSnapshot(s: ScalperSnapshot): void {
   const prevEntries = snap?.session.entries ?? s.session.entries;
   const prevExits = snap?.session.exits ?? s.session.exits;
@@ -356,15 +365,15 @@ function renderSnapshot(s: ScalperSnapshot): void {
 
   if (s.session.entries > prevEntries && s.position) {
     showToast(
-      `${s.position.direction} ${s.position.symbol} <span class="accent-mint">TP +1,75 $ / SL -1,75 $</span>`,
-      `Entrée ${fmtPrice(s.position.entryPrice)} · Spread ${fmtUsd(s.position.spreadAtEntryUsd)}`,
+      `${s.position.direction} ${s.position.symbol}${s.position.edge ? ` · ${s.position.edge} du range` : ""} <span class="accent-mint">TP +${s.position.targetUsd.toFixed(2)} $ / SL -${s.position.stopUsd.toFixed(2)} $</span>`,
+      `Entrée ${fmtPrice(s.position.entryPrice)} · ${s.position.lotSize} lot · Spread ${fmtUsd(s.position.spreadAtEntryUsd)}`,
       `entry-${s.session.entries}`,
     );
   } else if (s.session.exits > prevExits && s.trades[0]) {
     const t = s.trades[0];
     showToast(
       `Clôture ${t.symbol} <span class="${t.pnlUsd >= 0 ? "accent-mint" : "accent-red"}">${fmtUsd(t.pnlUsd, true)}</span>`,
-      `Motif : ${t.exitReason} (${t.holdSec}s) · Capital ${fmtUsd(s.wallet.equity)}`,
+      `Motif : ${motifLabel(t.exitReason)} (${t.holdSec}s) · Capital ${fmtUsd(s.wallet.equity)}`,
       `exit-${s.session.exits}`,
     );
   }
@@ -452,7 +461,8 @@ function renderSnapshot(s: ScalperSnapshot): void {
     sessStep.textContent = nextTxt;
     sessKv.innerHTML = `
       <div class="session-kv-row"><span>P&amp;L Trade</span><strong class="${pos.pnlUsd >= 0 ? "pass" : "fail"}">${fmtUsd(pos.pnlUsd, true)}</strong></div>
-      <div class="session-kv-row"><span>TP / SL</span><strong>+1,75 $ / ${pos.breakEvenArmed ? "BE +0,15 $" : "-1,75 $"}</strong></div>
+      <div class="session-kv-row"><span>TP / SL</span><strong>+${pos.targetUsd.toFixed(2)} $ / ${pos.breakEvenArmed ? "BE +0,15 $" : "-" + pos.stopUsd.toFixed(2) + " $"}</strong></div>
+      ${pos.edge ? `<div class="session-kv-row"><span>Range joué</span><strong class="run">${pos.edge} du range</strong></div>` : ""}
       <div class="session-kv-row"><span>Prochain signal</span><strong class="run">${nextTxt}</strong></div>`;
   } else {
     sessPair.textContent = "ANALYSTE · SCAN";
@@ -497,13 +507,13 @@ function renderSnapshot(s: ScalperSnapshot): void {
     pnlChip.textContent = `${pos.direction} ${pos.symbol} ${fmtUsd(pos.pnlUsd, true)}`;
     pnlChip.classList.toggle("neg", pos.pnlUsd < 0);
     document.querySelector("#posEntryChip")!.textContent = `ENTRÉE ${fmtPrice(pos.entryPrice, s.chart.decimals)}`;
-    document.querySelector("#posTpChip")!.textContent = `TP +1,75 $ (${fmtPrice(pos.targetPrice, s.chart.decimals)})`;
-    document.querySelector("#posSlChip")!.textContent = `${pos.breakEvenArmed ? "BE +0,15 $" : "SL -1,75 $"} · ${hold}s / ${pos.maxHoldSec}s`;
+    document.querySelector("#posTpChip")!.textContent = `TP +${pos.targetUsd.toFixed(2)} $ (${fmtPrice(pos.targetPrice, s.chart.decimals)})`;
+    document.querySelector("#posSlChip")!.textContent = `${pos.breakEvenArmed ? "BE +0,15 $" : "SL -" + pos.stopUsd.toFixed(2) + " $"} · ${hold}s / ${pos.maxHoldSec}s`;
   } else {
     posHud.classList.add("hidden");
     anaHud.classList.remove("hidden");
     document.querySelector("#analystChip")!.textContent = s.nextProposal
-      ? `ANALYSTE · Prochain : ${s.nextProposal.direction} ${s.nextProposal.symbol} (${s.nextProposal.score}/100)`
+      ? `ANALYSTE · Prochain : ${s.nextProposal.direction} ${s.nextProposal.symbol}${s.nextProposal.edge ? ` · joue le ${s.nextProposal.edge} du range` : ""} (${s.nextProposal.score}/100)`
       : `ANALYSTE · ${s.scene.analystStatus}`;
     document.querySelector("#analystScoreChip")!.textContent = s.nextProposal
       ? s.nextProposal.reason
@@ -535,7 +545,8 @@ function renderSnapshot(s: ScalperSnapshot): void {
   document.querySelector("#radarList")!.innerHTML = (s.symbols || [])
     .map((r) => {
       const cls = r.direction === "BUY" ? "buy" : r.direction === "SELL" ? "sell" : "";
-      const scoreTxt = !r.marketOpen ? "FERMÉ" : r.score > 0 ? `${r.direction ?? ""} ${r.score}` : r.statusLabel;
+      const rs = r.rangeState && r.rangeState !== "—" ? r.rangeState : "";
+      const scoreTxt = !r.marketOpen ? "FERMÉ" : `${rs || r.statusLabel}${r.statusLabel === "PRÊT" ? ` · ${r.direction ?? ""} ${r.score}` : ""}`;
       return `
         <div class="trade-row ${cls}" data-sym="${r.symbol}" style="cursor:pointer;">
           <span><strong>${r.symbol}</strong></span>
@@ -556,7 +567,7 @@ function renderSnapshot(s: ScalperSnapshot): void {
       .map((t) => `
         <div class="trade-row ${t.pnlUsd >= 0 ? "buy" : "sell"}">
           <span>${t.symbol} ${t.direction}</span>
-          <span>${t.holdSec}s · ${t.exitReason}</span>
+          <span>${t.holdSec}s · ${motifLabel(t.exitReason)}</span>
           <span>${fmtUsd(t.pnlUsd, true)}</span>
         </div>`)
       .join("");

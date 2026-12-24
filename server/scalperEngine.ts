@@ -19,6 +19,8 @@ import {
   computeEma,
   runAnalystScan,
 } from "./scalperStrategy.ts";
+import { RANGE_MAX_HOLD_SEC, liveBreakout, planRangeTrade, zoneSignal, closedCandles, type DetectedRange } from "./scalperRange.ts";
+import type { RangeContext } from "./scalperStrategy.ts";
 import type {
   AnalystProposal,
   ScalpClosedTrade,
@@ -39,7 +41,8 @@ const DAILY_PROFIT_TARGET_USD = 32;
 const RULES_FR = [
   "01 / Prix 100% réels : Flux temps réel TradingView WS (OANDA / Pepperstone) + Swissquote BBO (Or & Forex). Zéro simulation.",
   "02 / Duo d'agents : EXÉCUTEUR gère le trade actif pendant qu'ANALYSTE prépare en continu le prochain signal BUY/SELL.",
-  "03 / Scalping CFD 100 $ : Objectif +1,75 $ · Stop -1,75 $ (1:1) · Break-even à +1,10 $ · Sortie temps 2m30 · Spread réel facturé.",
+  "03 / Scalping RANGE uniquement : trade seulement les marchés en range (va-et-vient). ACHAT dans les 20 % bas du range avec rejet, VENTE dans les 20 % hauts avec rejet. Aucune entrée au milieu, en tendance ou après cassure.",
+  "03b / Sorties range : TP au milieu du range (≈ +1,50–2,00 $ grâce à la taille de lot) · SL juste hors du bord joué + tampon ATR + spread · Break-even à +1,10 $ · Sortie temps 5 min · CASSURE : dès qu'un prix en direct dépasse le haut ou le bas du range + tampon, la position est fermée immédiatement (gain ou perte) et le symbole est bloqué jusqu'à un nouveau range.",
   "04 / Règles de Mol : Arrêt automatique à +32,00 $ de profit par jour (heure Koweït UTC+3), reprise le lendemain. Aucune limite de perte journalière.",
   "05 / Garde-fou : Rejet des ticks aberrants (>1,5 % en <10 s ou écart >0,5 % vs Swissquote) et blocage des marchés fermés/figés.",
 ];
@@ -70,6 +73,8 @@ export class ScalperEngine {
   private nextProposal: AnalystProposal | null = null;
   private symbolCooldowns = new Map<string, number>();
   private lastPhase: ScalperSnapshot["scene"]["phase"] = "scan";
+  /** Range currently tracked per symbol (for breakout invalidation). */
+  private trackedRanges = new Map<string, DetectedRange>();
 
   constructor() {
     this.feed = new ScalperFeed((symbol, reason) => {
@@ -80,6 +85,9 @@ export class ScalperEngine {
   async start(): Promise<void> {
     const { state, migrated } = await this.store.load();
     this.state = state;
+    for (const [sym, r] of Object.entries((this.state.trackedRanges ?? {}) as Record<string, DetectedRange>)) {
+      if (r && typeof r.top === "number") this.trackedRanges.set(sym, r);
+    }
     this.rollKuwaitDayIfNeeded();
     if (migrated) {
       await this.store.save(this.state);
@@ -90,6 +98,7 @@ export class ScalperEngine {
     this.saveTimer = setInterval(() => {
       if (this.dirty) {
         this.dirty = false;
+        this.state.trackedRanges = Object.fromEntries(this.trackedRanges);
         void this.store.save(this.state);
       }
     }, SAVE_MS);
@@ -226,6 +235,7 @@ export class ScalperEngine {
     }
 
     // 2. ANALYST: continuously scan all 8 symbols in parallel and prepare the next signal
+    const blocks = (this.state.rangeBlocks ??= {});
     const scan = runAnalystScan(
       (sym) => this.feed.getTick(sym),
       (sym) => this.feed.getCandles(sym),
@@ -233,7 +243,37 @@ export class ScalperEngine {
       this.state.position?.symbol ?? null,
       this.symbolCooldowns,
       now,
+      (sym): RangeContext => ({ blockedAfter: blocks[sym]?.brokenAt ?? null, active: this.trackedRanges.get(sym) ?? null }),
     );
+    for (const [sym, ev] of scan.evals) {
+      if (ev.state === "RANGE" && ev.range) {
+        this.trackedRanges.set(sym, ev.range);
+        if (blocks[sym] && ev.range.rangeStart > blocks[sym].brokenAt) {
+          delete blocks[sym];
+          this.log("ANALYSTE", "Nouveau range détecté sur " + sym + " : symbole débloqué.");
+          this.dirty = true;
+        }
+      } else if (ev.state === "BREAKOUT") {
+        const tracked = this.trackedRanges.get(sym);
+        const at = ev.brokenAt ?? now;
+        if (!blocks[sym] || at > blocks[sym].brokenAt) {
+          blocks[sym] = { brokenAt: at, top: tracked?.top ?? 0, bottom: tracked?.bottom ?? 0 };
+          this.log("ANALYSTE", "CASSURE du range " + sym + " : symbole bloqué jusqu'à formation d'un nouveau range.");
+          this.dirty = true;
+        }
+        this.trackedRanges.delete(sym);
+      } else if (ev.state === "TREND") {
+        this.trackedRanges.delete(sym);
+      }
+    }
+    // A symbol blocked after a CASSURE stays shown as CASSURE until a new range is detected.
+    for (const row of scan.rows) {
+      if (blocks[row.symbol] && row.marketOpen && row.rangeState !== "EN RANGE") {
+        row.rangeState = "CASSURE";
+        if (row.statusLabel !== "EN COURS") row.statusLabel = "CASSURE";
+        if (row.range) row.range = { ...row.range, state: "BREAKOUT" };
+      }
+    }
     this.scanRows = scan.rows;
     this.nextProposal = scan.bestProposal;
     this.state.scanned += 1;
@@ -268,58 +308,74 @@ export class ScalperEngine {
 
   private tryEnterProposal(prop: AnalystProposal, rates: { eurusd: number; usdjpy: number }, now: number): void {
     const spec = INSTRUMENT_MAP.get(prop.symbol);
-    if (!spec) return;
+    if (!spec || !prop.edge || prop.rangeTop == null || prop.rangeBottom == null || prop.rangeMid == null) return;
     const tick = this.feed.getTick(spec.symbol);
     const fresh = isTickFreshForTrading(spec, tick, now);
     if (!fresh.open || !tick) return;
+    if (this.state.rangeBlocks?.[spec.symbol]) return;
 
     const entryPrice = prop.direction === "BUY" ? tick.ask : tick.bid;
     const markPrice = prop.direction === "BUY" ? tick.bid : tick.ask;
-    // Slippage/freshness guard vs analyst's reference price (<= 0.15%)
     if (Math.abs(entryPrice / prop.entryRef - 1) > 0.0015) {
-      this.log("RISQUE", `Entrée ${spec.symbol} annulée : prix décalé depuis la préparation.`);
+      this.log("RISQUE", "Entrée " + spec.symbol + " annulée : prix décalé depuis la préparation.");
       return;
     }
-
+    const range: DetectedRange = {
+      rangeStart: prop.rangeStart ?? now,
+      top: prop.rangeTop,
+      bottom: prop.rangeBottom,
+      mid: prop.rangeMid,
+      width: prop.rangeTop - prop.rangeBottom,
+      bars: 0, topTouches: 0, bottomTouches: 0, efficiency: 0, drift: 0, emaSlope: 0,
+      atr: prop.rangeAtr ?? 0,
+      lastBarTime: 0,
+    };
+    // Re-validate on the fresh price: still inside the range and still in the played edge zone with rejection.
+    if (liveBreakout(range, tick.mid, tick.spread)) return;
+    const z = zoneSignal(range, tick.mid, closedCandles(this.feed.getCandles(spec.symbol), now));
+    if (z.direction !== prop.direction) return;
     const perUnit = usdPerPriceUnit(spec, rates);
-    const spreadUsd = round2(tick.spread * perUnit);
-    if (spreadUsd > spec.maxSpreadUsd) return;
+    const plan = planRangeTrade(range, prop.direction, entryPrice, tick.spread, spec.lotSize, perUnit);
+    if (!plan.ok) return;
+    const spreadUsd = round2(tick.spread * perUnit * plan.lotMult);
 
-    const marginUsd = computeMarginUsd(spec, entryPrice, rates);
+    const marginUsd = round2(computeMarginUsd(spec, entryPrice, rates) * plan.lotMult);
     if (this.state.cash < Math.max(5, marginUsd * 0.5)) {
-      this.log("RISQUE", `Solde insuffisant ($${this.state.cash.toFixed(2)}) pour marge ${spec.symbol}.`);
+      this.log("RISQUE", "Solde insuffisant ($" + this.state.cash.toFixed(2) + ") pour marge " + spec.symbol + ".");
       return;
     }
 
-    // Compute exact TP & SL prices in quote units (accounting for exit side bid/ask)
-    const tpDist = SCALP_TARGET_USD / perUnit;
-    const slDist = SCALP_STOP_USD / perUnit;
-    const targetPrice = prop.direction === "BUY" ? entryPrice + tpDist : entryPrice - tpDist;
-    const stopPrice = prop.direction === "BUY" ? entryPrice - slDist : entryPrice + slDist;
-
-    const pnlUsd = computePnlUsd(spec, prop.direction, entryPrice, markPrice, rates);
+    const pnlUsd = round2(computePnlUsd(spec, prop.direction, entryPrice, markPrice, rates) * plan.lotMult);
     const pos: ScalpPosition = {
       id: uid("sc"),
       symbol: spec.symbol,
       label: spec.label,
       direction: prop.direction,
-      lotSize: spec.lotSize,
+      lotSize: plan.lotSize,
       entryPrice,
       markPrice,
       spreadAtEntryUsd: spreadUsd,
-      targetUsd: SCALP_TARGET_USD,
-      stopUsd: SCALP_STOP_USD,
-      stopPrice,
-      targetPrice,
+      targetUsd: plan.targetUsd,
+      stopUsd: plan.stopUsd,
+      stopPrice: plan.stopPrice,
+      targetPrice: plan.targetPrice,
       breakEvenArmed: false,
       peakPnlUsd: pnlUsd,
       pnlUsd,
       pnlPct: round2((pnlUsd / Math.max(1, this.state.cash)) * 100),
       marginUsd,
       openedAt: now,
-      maxHoldSec: SCALP_MAX_HOLD_SEC,
+      maxHoldSec: RANGE_MAX_HOLD_SEC,
       reason: prop.reason,
       source: tick.source,
+      strategy: "range",
+      lotMult: plan.lotMult,
+      rangeTop: range.top,
+      rangeBottom: range.bottom,
+      rangeMid: range.mid,
+      rangeStart: range.rangeStart,
+      rangeAtr: range.atr,
+      edge: prop.edge,
     };
 
     this.state.position = pos;
@@ -327,9 +383,12 @@ export class ScalperEngine {
     this.userSelectedSymbol = false;
     this.selectedSymbol = spec.symbol;
 
+    const edgeTxt = prop.edge === "BAS" ? "BAS du range" : "HAUT du range";
     this.log(
       "EXÉCUTEUR",
-      `${prop.direction} ${spec.symbol} (${spec.lotSize} lot) @ ${entryPrice.toFixed(spec.decimals)} · Spread ${spreadUsd.toFixed(2)} $ · TP +${SCALP_TARGET_USD.toFixed(2)} $ / SL -${SCALP_STOP_USD.toFixed(2)} $ · ${prop.reason}`,
+      prop.direction + " " + spec.symbol + " (" + plan.lotSize + " lot) @ " + entryPrice.toFixed(spec.decimals) + " · " + edgeTxt +
+        " · Spread " + spreadUsd.toFixed(2) + " $ · TP milieu " + plan.targetPrice.toFixed(spec.decimals) + " (+" + plan.targetUsd.toFixed(2) +
+        " $) / SL " + plan.stopPrice.toFixed(spec.decimals) + " (-" + plan.stopUsd.toFixed(2) + " $)",
     );
     this.emitEvent({
       id: uid("evt"),
@@ -341,7 +400,7 @@ export class ScalperEngine {
       equity: this.equity(),
       dailyPnlUsd: round2(this.state.dailyRealizedPnl),
       source: tick.source,
-      message: `Entrée ${prop.direction} ${spec.symbol} @ ${entryPrice.toFixed(spec.decimals)} (spread ${spreadUsd.toFixed(2)} $)`,
+      message: "Entrée " + prop.direction + " " + spec.symbol + " @ " + entryPrice.toFixed(spec.decimals) + " · " + edgeTxt + " (spread " + spreadUsd.toFixed(2) + " $)",
     });
     this.dirty = true;
     void this.store.save(this.state);
@@ -355,29 +414,48 @@ export class ScalperEngine {
     const tick = this.feed.getTick(pos.symbol);
     if (!tick) return;
 
+    const mult = pos.lotMult ?? (spec.lotSize > 0 ? pos.lotSize / spec.lotSize : 1);
     const exitPrice = pos.direction === "BUY" ? tick.bid : tick.ask;
-    const pnlUsd = computePnlUsd(spec, pos.direction, pos.entryPrice, exitPrice, rates);
+    const pnlUsd = round2(computePnlUsd(spec, pos.direction, pos.entryPrice, exitPrice, rates) * mult);
     pos.markPrice = exitPrice;
     pos.pnlUsd = pnlUsd;
     pos.pnlPct = round2((pnlUsd / Math.max(1, this.state.cash)) * 100);
     pos.peakPnlUsd = Math.max(pos.peakPnlUsd, pnlUsd);
+    const holdSec = Math.round((now - pos.openedAt) / 1000);
+
+    const isRange = pos.strategy === "range" && pos.rangeTop != null && pos.rangeBottom != null;
+    if (isRange) {
+      // Mol's rule: as soon as a live tick breaks the range (top/bottom + buffer), close immediately,
+      // whether in profit or loss, with reason CASSURE, and block the symbol until a new range forms.
+      const rg = { top: pos.rangeTop!, bottom: pos.rangeBottom!, width: pos.rangeTop! - pos.rangeBottom!, atr: pos.rangeAtr ?? 0 };
+      const brk = liveBreakout(rg, tick.mid, tick.spread);
+      if (brk) {
+        const closed = closedCandles(this.feed.getCandles(pos.symbol), now);
+        const blocks = (this.state.rangeBlocks ??= {});
+        blocks[pos.symbol] = { brokenAt: closed.length ? closed[closed.length - 1].t : now, top: rg.top, bottom: rg.bottom };
+        this.trackedRanges.delete(pos.symbol);
+        this.closePosition(pos, exitPrice, pnlUsd, holdSec, "CASSURE", now);
+        return;
+      }
+    }
 
     // Arm break-even +$0.15 once profit hits +$1.10
     if (!pos.breakEvenArmed && pnlUsd >= SCALP_BREAKEVEN_TRIGGER_USD) {
       pos.breakEvenArmed = true;
-      const perUnit = usdPerPriceUnit(spec, rates);
+      const perUnit = usdPerPriceUnit(spec, rates) * mult;
       const lockDist = SCALP_BREAKEVEN_LOCK_USD / perUnit;
       pos.stopPrice = pos.direction === "BUY" ? pos.entryPrice + lockDist : pos.entryPrice - lockDist;
-      this.log("SORTIE", `Break-even armé sur ${pos.symbol} (+${SCALP_BREAKEVEN_LOCK_USD.toFixed(2)} $ protégés).`);
+      this.log("SORTIE", "Break-even armé sur " + pos.symbol + " (+" + SCALP_BREAKEVEN_LOCK_USD.toFixed(2) + " $ protégés).");
     }
 
-    const holdSec = Math.round((now - pos.openedAt) / 1000);
     let reason: ScalpClosedTrade["exitReason"] | null = null;
-    if (pnlUsd >= pos.targetUsd) {
+    const hitTargetPrice = isRange && (pos.direction === "BUY" ? exitPrice >= pos.targetPrice : exitPrice <= pos.targetPrice);
+    const stopHit = pos.direction === "BUY" ? exitPrice <= pos.stopPrice : exitPrice >= pos.stopPrice;
+    if (hitTargetPrice || pnlUsd >= (isRange ? Math.max(pos.targetUsd, 2.0) : pos.targetUsd)) {
       reason = "TP";
     } else if (pos.breakEvenArmed && pnlUsd <= SCALP_BREAKEVEN_LOCK_USD) {
       reason = "BE";
-    } else if (pnlUsd <= -pos.stopUsd) {
+    } else if (isRange ? !pos.breakEvenArmed && stopHit : pnlUsd <= -pos.stopUsd) {
       reason = "SL";
     } else if (holdSec >= pos.maxHoldSec) {
       reason = "TIME";
@@ -429,7 +507,7 @@ export class ScalperEngine {
     this.state.flows = [
       {
         ts: now,
-        kind: (reason === "MANUAL" ? "SELL" : reason) as "TP" | "SL" | "BE" | "TIME" | "SELL",
+        kind: (reason === "MANUAL" ? "SELL" : reason) as "TP" | "SL" | "BE" | "TIME" | "SELL" | "CASSURE",
         symbol: pos.symbol,
         amountUsd: pnlUsd,
         equity: this.state.cash,
@@ -439,7 +517,7 @@ export class ScalperEngine {
     ].slice(0, 200);
 
     const sign = pnlUsd >= 0 ? "+" : "";
-    const motifFr = reason === "TP" ? "Objectif atteint" : reason === "SL" ? "Stop-loss" : reason === "BE" ? "Break-even" : "Temps écoulé";
+    const motifFr = reason === "TP" ? "Objectif atteint" : reason === "SL" ? "Stop-loss" : reason === "BE" ? "Break-even" : reason === "CASSURE" ? "CASSURE du range" : "Temps écoulé";
     this.log(
       "SORTIE",
       `Clôture ${pos.symbol} (${motifFr}, ${holdSec}s) @ ${exitPrice.toFixed(dec)} · P&L ${sign}${pnlUsd.toFixed(2)} $ · Solde ${this.state.cash.toFixed(2)} $`,
@@ -489,6 +567,14 @@ export class ScalperEngine {
 
   private emitEvent(ev: ScalpEvent): void {
     this.state.events = [...this.state.events, ev].slice(-300);
+  }
+
+  private chartRange(symbol: string, pos: ScalpPosition | null): ScalperSnapshot["chart"]["range"] {
+    if (pos && pos.strategy === "range" && pos.rangeTop != null && pos.rangeBottom != null) {
+      return { state: "RANGE", rangeStart: pos.rangeStart ?? null, top: pos.rangeTop, bottom: pos.rangeBottom, mid: pos.rangeMid ?? (pos.rangeTop + pos.rangeBottom) / 2, bars: 0, topTouches: 0, bottomTouches: 0 };
+    }
+    const row = this.scanRows.find((r) => r.symbol === symbol);
+    return row?.range ?? null;
   }
 
   snapshot(): ScalperSnapshot {
@@ -573,6 +659,7 @@ export class ScalperEngine {
           targetPrice: sameSymPos ? sameSymPos.targetPrice : null,
           direction: sameSymPos ? sameSymPos.direction : null,
         },
+        range: this.chartRange(spec.symbol, sameSymPos),
       },
       scene: {
         phase: this.lastPhase,

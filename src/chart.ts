@@ -96,6 +96,11 @@ export function drawMainChart(
   if (m.stopPrice && m.stopPrice > 0) { lo = Math.min(lo, m.stopPrice); hi = Math.max(hi, m.stopPrice); }
   if (m.targetPrice && m.targetPrice > 0) { lo = Math.min(lo, m.targetPrice); hi = Math.max(hi, m.targetPrice); }
 
+  const rg = snap.chart.range && snap.chart.range.state === "RANGE" && snap.chart.range.top != null && snap.chart.range.bottom != null && snap.chart.range.top > snap.chart.range.bottom ? snap.chart.range : null;
+  const rgT = rg ? rg.top : null;
+  const rgB = rg ? rg.bottom : null;
+  if (rgT !== null && rgB !== null) { lo = Math.min(lo, rgB); hi = Math.max(hi, rgT); }
+
   const span = Math.max(hi - lo, hi * 0.0004, 1e-6);
   lo -= span * 0.10;
   hi += span * 0.10;
@@ -144,6 +149,53 @@ export function drawMainChart(
     const bh = Math.max(1.8, Math.abs(yc - yo));
     ctx.fillStyle = col;
     ctx.fillRect(cx - bodyW / 2, top, bodyW, bh);
+  }
+
+  // Detected range: top / middle / bottom lines + band + edge zones (20 %)
+  if (rgT !== null && rgB !== null) {
+    const rgTop: number = rgT;
+    const rgBot: number = rgB;
+    let x0 = plotX;
+    if (rg && rg.rangeStart) {
+      const idx = candles.findIndex((c) => c.t >= rg.rangeStart!);
+      if (idx > 0) x0 = plotX + idx * slotW;
+    }
+    const yTop = yOf(rgTop);
+    const yBot = yOf(rgBot);
+    const yMid = yOf(rg?.mid ?? (rgTop + rgBot) / 2);
+    const yBotZone = yOf(rgBot + 0.2 * (rgTop - rgBot));
+    const yTopZone = yOf(rgTop - 0.2 * (rgTop - rgBot));
+    ctx.save();
+    ctx.fillStyle = "rgba(67, 240, 255, 0.07)";
+    ctx.fillRect(x0, yTop, plotX + plotW - x0, yBot - yTop);
+    ctx.fillStyle = "rgba(52, 245, 165, 0.10)";
+    ctx.fillRect(x0, yBotZone, plotX + plotW - x0, yBot - yBotZone);
+    ctx.fillStyle = "rgba(244, 91, 120, 0.10)";
+    ctx.fillRect(x0, yTop, plotX + plotW - x0, yTopZone - yTop);
+    const rline = (y: number, color: string, dash: number[], label: string, price: number) => {
+      ctx.setLineDash(dash);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x0, y);
+      ctx.lineTo(plotX + plotW, y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = color;
+      ctx.font = "700 10px 'JetBrains Mono', monospace";
+      ctx.textAlign = "left";
+      ctx.fillText(label + " " + fmtPrice(price, dec), x0 + 6, y - 4);
+    };
+    rline(yTop, "rgba(244, 91, 120, 0.95)", [], "HAUT RANGE", rgTop);
+    rline(yMid, "rgba(255, 214, 102, 0.9)", [6, 4], "MILIEU", rg?.mid ?? (rgTop + rgBot) / 2);
+    rline(yBot, "rgba(52, 245, 165, 0.95)", [], "BAS RANGE", rgBot);
+    ctx.restore();
+  } else if (snap.chart.range && snap.chart.range.state === "BREAKOUT") {
+    ctx.save();
+    ctx.fillStyle = "rgba(244, 91, 120, 0.9)";
+    ctx.font = "700 11px 'JetBrains Mono', monospace";
+    ctx.fillText("CASSURE · symbole bloqué jusqu'à un nouveau range", plotX + 8, plotY + 14);
+    ctx.restore();
   }
 
   // EMA 9 & EMA 21
@@ -198,7 +250,7 @@ export function drawMainChart(
     entryX = plotX + plotW * 0.5;
   }
   if (m.targetPrice) {
-    drawLevel(m.targetPrice, "#34f5a5", `TP +1,75 $ · ${fmtPrice(m.targetPrice, dec)}`);
+    drawLevel(m.targetPrice, "#34f5a5", `TP${snap.position && snap.position.symbol === snap.chart.symbol && snap.position.strategy === "range" ? " MILIEU" : ""} · ${fmtPrice(m.targetPrice, dec)}`);
   }
   if (m.stopPrice) {
     stopY = drawLevel(m.stopPrice, "#f45b78", `SL · ${fmtPrice(m.stopPrice, dec)}`);

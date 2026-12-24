@@ -50,6 +50,17 @@ export interface ScalpCandle {
   v: number;
 }
 
+export interface RangeView {
+  state: "RANGE" | "TREND" | "BREAKOUT" | "NODATA";
+  rangeStart: number | null;
+  top: number | null;
+  bottom: number | null;
+  mid: number | null;
+  bars: number;
+  topTouches: number;
+  bottomTouches: number;
+}
+
 export interface AnalystProposal {
   symbol: string;
   label: string;
@@ -69,9 +80,22 @@ export interface AnalystProposal {
   preparedAt: number;
   valid: boolean;
   statusText: string;
+  /** Range edge being played: "BAS" (buy near bottom) or "HAUT" (sell near top). */
+  edge?: "BAS" | "HAUT";
+  rangeTop?: number;
+  rangeBottom?: number;
+  rangeMid?: number;
+  rangeStart?: number;
+  rangeAtr?: number;
+  lotSize?: number;
+  lotMult?: number;
+  stopPrice?: number;
+  targetPrice?: number;
 }
 
 export interface SymbolScanRow {
+  rangeState?: "EN RANGE" | "TENDANCE" | "CASSURE" | "—";
+  range?: RangeView | null;
   symbol: string;
   label: string;
   category: MarketCategory;
@@ -119,6 +143,15 @@ export interface ScalpPosition {
   maxHoldSec: number;
   reason: string;
   source: string;
+  /** Range trade metadata (absent on legacy momentum positions). */
+  strategy?: "range" | "legacy";
+  lotMult?: number;
+  rangeTop?: number;
+  rangeBottom?: number;
+  rangeMid?: number;
+  rangeStart?: number;
+  rangeAtr?: number;
+  edge?: "BAS" | "HAUT";
 }
 
 export interface ScalpClosedTrade {
@@ -134,7 +167,7 @@ export interface ScalpClosedTrade {
   openedAt: number;
   closedAt: number;
   holdSec: number;
-  exitReason: "TP" | "SL" | "BE" | "TIME" | "MANUAL";
+  exitReason: "TP" | "SL" | "BE" | "TIME" | "MANUAL" | "CASSURE";
   note: string;
   source: string;
 }
@@ -164,7 +197,7 @@ export interface ScalpLog {
 
 export interface ScalpFlow {
   ts: number;
-  kind: "SEED" | "BUY" | "SELL" | "TP" | "SL" | "TIME" | "BE";
+  kind: "SEED" | "BUY" | "SELL" | "TP" | "SL" | "TIME" | "BE" | "CASSURE";
   symbol: string;
   amountUsd: number;
   equity: number;
@@ -193,6 +226,10 @@ export interface ScalperPersistedState {
   events: ScalpEvent[];
   migrations: Record<string, boolean>;
   archivedMemecoin?: unknown;
+  archivedMomentumScalper?: unknown;
+  /** Symbols blocked after a range break: only a range starting after brokenAt is tradable. */
+  rangeBlocks?: Record<string, { brokenAt: number; top: number; bottom: number }>;
+  trackedRanges?: Record<string, unknown>;
 }
 
 export interface ScalperSnapshot {
@@ -254,6 +291,7 @@ export interface ScalperSnapshot {
       targetPrice: number | null;
       direction: TradeDirection | null;
     };
+    range?: RangeView | null;
   };
   scene: {
     phase: "scan" | "ready" | "hold" | "exit" | "target_reached";

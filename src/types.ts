@@ -9,7 +9,20 @@ export interface ScalpCandle {
   v: number;
 }
 
+export interface RangeView {
+  state: "RANGE" | "TREND" | "BREAKOUT" | "NODATA";
+  rangeStart: number | null;
+  top: number | null;
+  bottom: number | null;
+  mid: number | null;
+  bars: number;
+  topTouches: number;
+  bottomTouches: number;
+}
+
 export interface AnalystProposal {
+  edge?: "BAS" | "HAUT";
+
   symbol: string;
   label: string;
   direction: TradeDirection;
@@ -31,6 +44,8 @@ export interface AnalystProposal {
 }
 
 export interface SymbolScanRow {
+  rangeState?: "EN RANGE" | "TENDANCE" | "CASSURE" | "—";
+  range?: RangeView | null;
   symbol: string;
   label: string;
   category: "metal" | "index" | "forex";
@@ -78,6 +93,12 @@ export interface ScalpPosition {
   maxHoldSec: number;
   reason: string;
   source: string;
+  strategy?: "range" | "legacy";
+  lotMult?: number;
+  rangeTop?: number;
+  rangeBottom?: number;
+  rangeMid?: number;
+  edge?: "BAS" | "HAUT";
 }
 
 export interface ScalpClosedTrade {
@@ -93,7 +114,7 @@ export interface ScalpClosedTrade {
   openedAt: number;
   closedAt: number;
   holdSec: number;
-  exitReason: "TP" | "SL" | "BE" | "TIME" | "MANUAL";
+  exitReason: "TP" | "SL" | "BE" | "TIME" | "MANUAL" | "CASSURE";
   note: string;
   source: string;
 }
@@ -172,6 +193,7 @@ export interface ScalperSnapshot {
       targetPrice: number | null;
       direction: TradeDirection | null;
     };
+    range?: RangeView | null;
   };
   scene: {
     phase: "scan" | "ready" | "hold" | "exit" | "target_reached";
