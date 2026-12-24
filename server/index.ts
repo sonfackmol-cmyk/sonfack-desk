@@ -4,15 +4,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import { WebSocketServer, type WebSocket } from "ws";
-import { DeskEngine } from "./engine.ts";
-import { grokTokenConfigured, grokTokenOk } from "./grok.ts";
+import { ScalperEngine } from "./scalperEngine.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 const DIST = path.join(ROOT, "dist");
 const PORT = Number(process.env.PORT) || 8787;
 
-const engine = new DeskEngine();
+const engine = new ScalperEngine();
 let engineReady = false;
 const app = express();
 app.disable("x-powered-by");
@@ -30,7 +29,7 @@ app.use((req, res, next) => {
 });
 
 app.get("/api/health", (_req, res) => {
-  res.status(200).json({ ok: true, live: true, name: "Sonfack Desk" });
+  res.status(200).json({ ok: true, live: true, name: "Sonfack Desk", engineType: "mt5-scalper" });
 });
 
 app.use("/api", (req, res, next) => {
@@ -51,8 +50,15 @@ app.get("/api/events", (req, res) => {
   res.json({
     since,
     serverTime: Date.now(),
+    engineType: "mt5-scalper",
     events: engine.eventsSince(since),
   });
+});
+
+app.get("/api/summary", (req, res) => {
+  const hRaw = typeof req.query.hours === "string" ? Number(req.query.hours) : 1;
+  const hours = Number.isFinite(hRaw) && hRaw > 0 ? hRaw : 1;
+  res.json(engine.summary(hours));
 });
 
 app.get("/api/snapshot", (_req, res) => {
@@ -60,67 +66,20 @@ app.get("/api/snapshot", (_req, res) => {
 });
 
 app.post("/api/control", (req, res) => {
-  const body = req.body as { paused?: boolean; check?: boolean };
+  const body = (req.body ?? {}) as { paused?: boolean; check?: boolean; symbol?: string };
   if (typeof body.paused === "boolean") engine.setPaused(body.paused);
-  if (body.check) engine.requestCheck();
+  if (typeof body.symbol === "string") engine.selectSymbol(body.symbol);
+  if (body.check) engine.requestScan();
   res.json({ ok: true, paused: engine.status().paused });
 });
 
-
-// Grok Bot manual trading API (token-protected via header x-grok-token = GROK_TRADE_TOKEN).
-app.use("/api/grok", (req, res, next) => {
-  res.setHeader("Cache-Control", "no-store");
-  if (!grokTokenConfigured()) {
-    res.status(503).json({ ok: false, error: "GROK_TRADE_TOKEN not configured" });
-    return;
-  }
-  if (!grokTokenOk(req.header("x-grok-token"))) {
-    res.status(401).json({ ok: false, error: "unauthorized" });
-    return;
-  }
-  next();
-});
-
-app.get("/api/grok/market", async (req, res) => {
-  try {
-    const q = req.query;
-    const out = await engine.grokMarket({
-      candles: q.candles !== "0",
-      risk: q.risk !== "0",
-      limit: typeof q.limit === "string" ? Number(q.limit) || 40 : 40,
-    });
-    res.json(out);
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : "market error" });
-  }
-});
-
-app.post("/api/grok/buy", async (req, res) => {
-  try {
-    const r = await engine.grokBuy((req.body ?? {}) as Record<string, unknown>);
-    res.status(r.status).json(r.body);
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : "buy error" });
-  }
-});
-
-app.post("/api/grok/sell", async (req, res) => {
-  try {
-    const r = await engine.grokSell((req.body ?? {}) as Record<string, unknown>);
-    res.status(r.status).json(r.body);
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : "sell error" });
-  }
-});
-
-app.get("/api/grok/journal", (req, res) => {
-  const raw = typeof req.query.since === "string" ? req.query.since : "";
-  let since = 0;
-  if (raw) {
-    const n = Number(raw);
-    since = Number.isFinite(n) ? (n < 1e11 ? n * 1000 : n) : Date.parse(raw) || 0;
-  }
-  res.json(engine.grokJournal(since));
+// Memecoin engine is disabled: prevent any legacy routine from trading or sharing the wallet.
+app.use("/api/grok", (_req, res) => {
+  res.status(410).json({
+    ok: false,
+    disabled: true,
+    error: "Moteur memecoin désactivé : Sonfack Desk fonctionne désormais en mode Scalper MT5 multi-marchés (Or, Indices, Forex).",
+  });
 });
 
 app.use(express.static(DIST, { index: false, maxAge: "1h" }));
@@ -147,9 +106,10 @@ wss.on("connection", (ws) => {
   if (engineReady) send(ws, { type: "state", payload: engine.snapshot() });
   ws.on("message", (raw) => {
     try {
-      const msg = JSON.parse(String(raw)) as { type?: string; paused?: boolean };
+      const msg = JSON.parse(String(raw)) as { type?: string; paused?: boolean; symbol?: string };
       if (msg.type === "pause" && typeof msg.paused === "boolean") engine.setPaused(msg.paused);
-      if (msg.type === "check") engine.requestCheck();
+      if (msg.type === "check") engine.requestScan();
+      if (msg.type === "select" && typeof msg.symbol === "string") engine.selectSymbol(msg.symbol);
     } catch {
       send(ws, { type: "error", payload: "bad message" });
     }
@@ -171,22 +131,18 @@ process.on("uncaughtException", (err) => {
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`Sonfack Desk Advanced live on http://0.0.0.0:${PORT}`);
+  console.log(`Sonfack Desk Scalper MT5 live on http://0.0.0.0:${PORT}`);
 });
 
 await engine.start();
 engineReady = true;
 
-// Graceful shutdown (Render sends SIGTERM on deploys/restarts): flush state before exiting.
 let shuttingDown = false;
 async function gracefulShutdown(signal: string): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`${signal} received: saving state before exit`);
-  const force = setTimeout(() => {
-    console.error("Shutdown flush timed out; exiting");
-    process.exit(0);
-  }, 20_000);
+  console.log(`${signal} received: saving scalper state before exit`);
+  const force = setTimeout(() => process.exit(0), 15_000);
   force.unref();
   try {
     await engine.shutdown();
@@ -199,14 +155,11 @@ async function gracefulShutdown(signal: string): Promise<void> {
 process.on("SIGTERM", () => void gracefulShutdown("SIGTERM"));
 process.on("SIGINT", () => void gracefulShutdown("SIGINT"));
 
-// Render starts the service with `npm start`, and npm does not forward SIGTERM to the
-// node process: npm just exits and the server keeps running until it is killed.
-// The npm process is the session leader, so watch it and flush state when it disappears.
 function sessionLeaderPid(): number | null {
   try {
     const stat = readFileSync("/proc/self/stat", "utf8");
     const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-    const session = Number(fields[3]); // pid, ppid, pgrp, session
+    const session = Number(fields[3]);
     return Number.isFinite(session) && session > 0 ? session : null;
   } catch {
     return null;
@@ -225,25 +178,21 @@ if (leaderPid && leaderPid !== process.pid && processAlive(leaderPid)) {
   const leaderWatch = setInterval(() => {
     if (!processAlive(leaderPid)) {
       clearInterval(leaderWatch);
-      void gracefulShutdown("Start process (session leader) exited");
+      void gracefulShutdown("Start process exited");
     }
   }, 250);
   leaderWatch.unref();
 }
 
-
-// Keep-alive on Render: ping our own public health endpoint every 5 minutes so the
-// free web service receives inbound traffic and does not spin down.
 const RENDER_EXTERNAL_URL = (process.env.RENDER_EXTERNAL_URL ?? "").replace(/\/+$/, "");
 if (RENDER_EXTERNAL_URL) {
   const keepAlive = async (): Promise<void> => {
     try {
-      const res = await fetch(RENDER_EXTERNAL_URL + "/api/health", { headers: { "User-Agent": "SonfackDesk-KeepAlive/1.0" } });
+      const res = await fetch(RENDER_EXTERNAL_URL + "/api/health", { headers: { "User-Agent": "SonfackDesk-KeepAlive/2.0" } });
       console.log("Keep-alive ping " + res.status);
     } catch (err) {
       console.warn("Keep-alive ping failed:", err instanceof Error ? err.message : err);
     }
   };
   setInterval(() => void keepAlive(), 5 * 60 * 1000).unref();
-  console.log("Keep-alive enabled for " + RENDER_EXTERNAL_URL);
 }

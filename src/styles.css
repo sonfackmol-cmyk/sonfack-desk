@@ -1610,3 +1610,53 @@ html.layout-wide .start-equity { white-space: nowrap; }
   html.layout-wide .session-bar-track { display: none; }
   html.layout-wide .session-foot { margin-top: 4px; }
 }
+
+/* === MT5 SCALPER ADDITIONS === */
+.scalper-strip {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 8px;
+}
+.scalper-strip .pair-pill {
+  background: rgba(18, 22, 38, 0.88);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  padding: 7px 9px;
+}
+.scalper-strip .pair-pill:hover {
+  border-color: rgba(67, 240, 255, 0.55);
+}
+.pair-status.mint {
+  color: #34f5a5;
+}
+.mt5-placeholder {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(67, 240, 255, 0.08);
+  border: 1px dashed rgba(67, 240, 255, 0.45);
+}
+.mt5-badge {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #09101d;
+  background: #43f0ff;
+}
+.mt5-copy {
+  font-size: 12px;
+  line-height: 1.45;
+  color: #d6e4ff;
+}
+.agent-slots {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+

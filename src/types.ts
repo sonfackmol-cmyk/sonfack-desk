@@ -1,147 +1,185 @@
-export type AgentId =
-  | "TOKEN"
-  | "SCOUT"
-  | "RISK"
-  | "CHIEF"
-  | "RUG"
-  | "WAIT"
-  | "EXIT"
-  | "SHILL"
-  | "SIGNAL"
-  | "JOURNAL"
-  | "WHALE"
-  | "SNIPER"
-  | "DISPATCH";
+export type TradeDirection = "BUY" | "SELL";
 
-export type CheckStatus = "pending" | "run" | "pass" | "fail";
+export interface ScalpCandle {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+}
 
-export interface DeskSnapshot {
+export interface AnalystProposal {
+  symbol: string;
+  label: string;
+  direction: TradeDirection;
+  score: number;
+  reason: string;
+  entryRef: number;
+  bid: number;
+  ask: number;
+  spreadUsd: number;
+  atrUsd: number;
+  emaFast: number;
+  emaSlow: number;
+  rsi: number;
+  targetUsd: number;
+  stopUsd: number;
+  preparedAt: number;
+  valid: boolean;
+  statusText: string;
+}
+
+export interface SymbolScanRow {
+  symbol: string;
+  label: string;
+  category: "metal" | "index" | "forex";
+  color: string;
+  decimals: number;
+  sourceLabel: string;
+  bid: number;
+  ask: number;
+  mid: number;
+  spread: number;
+  spreadUsd: number;
+  changePct: number;
+  ageSec: number;
+  marketOpen: boolean;
+  tradable: boolean;
+  statusLabel: string;
+  trend: "UP" | "DOWN" | "FLAT";
+  direction: TradeDirection | null;
+  score: number;
+  rsi: number;
+  atrUsd: number;
+  reason: string;
+  candlesCount: number;
+}
+
+export interface ScalpPosition {
+  id: string;
+  symbol: string;
+  label: string;
+  direction: TradeDirection;
+  lotSize: number;
+  entryPrice: number;
+  markPrice: number;
+  spreadAtEntryUsd: number;
+  targetUsd: number;
+  stopUsd: number;
+  stopPrice: number;
+  targetPrice: number;
+  breakEvenArmed: boolean;
+  peakPnlUsd: number;
+  pnlUsd: number;
+  pnlPct: number;
+  marginUsd: number;
+  openedAt: number;
+  maxHoldSec: number;
+  reason: string;
+  source: string;
+}
+
+export interface ScalpClosedTrade {
+  id: string;
+  symbol: string;
+  label: string;
+  direction: TradeDirection;
+  lotSize: number;
+  entryPrice: number;
+  exitPrice: number;
+  spreadCostUsd: number;
+  pnlUsd: number;
+  openedAt: number;
+  closedAt: number;
+  holdSec: number;
+  exitReason: "TP" | "SL" | "BE" | "TIME" | "MANUAL";
+  note: string;
+  source: string;
+}
+
+export interface ScalpLog {
+  ts: number;
+  agent: string;
+  action: string;
+}
+
+export interface ScalpFlow {
+  ts: number;
+  kind: string;
+  symbol: string;
+  amountUsd: number;
+  equity: number;
+  note: string;
+}
+
+export interface ScalperSnapshot {
   serverTime: number;
   startedAt: number;
   paused: boolean;
   live: boolean;
-  marketSource: string;
+  engineType: "mt5-scalper";
+  kuwaitTime: string;
+  kuwaitDate: string;
   feed: {
-    status: string;
-    source: string;
-    rateLimited: boolean;
-    lastRealTickAt: number | null;
-    pairsCached: number;
+    connected: boolean;
+    liveSymbols: number;
+    totalSymbols: number;
+    lastTickAt: number | null;
+    guardRejects: number;
     detail: string;
   };
   wallet: {
     equity: number;
     cash: number;
+    startEquity: number;
     netPnl: number;
     roi: number;
-    multiple: number;
-    startEquity: number;
+    dailyPnlUsd: number;
+    dailyTargetUsd: number;
+    dailyTargetReached: boolean;
+    winRatePct: number;
+    wins: number;
+    losses: number;
+    totalTrades: number;
   };
   session: {
     scanned: number;
-    vetoes: number;
     entries: number;
     exits: number;
   };
-  active: null | {
-    symbol: string;
-    name: string;
-    address: string;
-    pairAddress: string;
-    price: number;
-    changePct: number;
-    liquidityUsd: number;
-    volumeH24: number;
-    color: string;
-    source: string;
-  };
-  preflight: {
-    visible: boolean;
-    failed: boolean;
-    spinning: boolean;
-    checks: { id: string; label: string; status: CheckStatus }[];
-  };
-  checklist: {
-    authority: CheckStatus;
-    liquidity: CheckStatus;
-    top10: CheckStatus;
-    monitor: string;
-  };
-  position: null | {
-    symbol: string;
-    entryPrice: number;
-    price: number;
-    qty: number;
-    remainingQty: number;
-    costUsd: number;
-    pnlPct: number;
-    pnlUsd: number;
-    stopPrice: number;
-    halfPrice: number;
-    halved: boolean;
-    trailPrice: number | null;
-    peakPrice: number;
-    stopWatch: boolean;
-  };
+  selectedSymbol: string;
+  symbols: SymbolScanRow[];
+  position: ScalpPosition | null;
+  nextProposal: AnalystProposal | null;
   chart: {
     symbol: string;
-    prices: number[];
-    candles?: Array<{ t: number; o: number; h: number; l: number; c: number; v: number }>;
+    label: string;
+    decimals: number;
+    sourceLabel: string;
+    bid: number;
+    ask: number;
+    mid: number;
+    spreadUsd: number;
+    marketOpen: boolean;
+    candles: ScalpCandle[];
+    emaFast: number[];
+    emaSlow: number[];
     trend: "up" | "down";
     markers: {
-      entryIndex: number | null;
-      soldIndex: number | null;
+      entryPrice: number | null;
       stopPrice: number | null;
-      halfPrice: number | null;
-      trailPrice: number | null;
-      stopWatch: boolean;
+      targetPrice: number | null;
+      direction: TradeDirection | null;
     };
   };
   scene: {
-    phase: string;
-    flights: { agent: AgentId; mode: "desk" | "fly"; x: number; y: number; effect: string | null }[];
-    vetoStamp: boolean;
-    particles: boolean;
-    hudFlash: boolean;
-    soldMarker: boolean;
+    phase: "scan" | "ready" | "hold" | "exit" | "target_reached";
+    executorStatus: string;
+    analystStatus: string;
   };
-  orderbook: {
-    asks: { price: number; size: number; depth: number }[];
-    bids: { price: number; size: number; depth: number }[];
-    liquidityUsd: number;
-    trades: { ts: number; side: "buy" | "sell"; price: number; sizeUsd: number; tx: string }[];
-  };
-  tags: { symbol: string; label: string; kind: string; ts: number }[];
-  logs: { ts: number; agent: string; action: string }[];
-  positions: Array<{
-    symbol: string;
-    entryPrice: number;
-    price: number;
-    remainingQty: number;
-    pnlPct: number;
-    pnlUsd: number;
-    stopPrice: number;
-    trailPrice: number | null;
-    halved: boolean;
-  }>;
-  trades: Array<{
-    id: string;
-    ts: number;
-    symbol: string;
-    side: string;
-    price: number;
-    sizeUsd: number;
-    qty: number;
-    pnlUsd: number;
-    reason: string;
-  }>;
-  flows: Array<{
-    ts: number;
-    kind: string;
-    symbol: string;
-    amountUsd: number;
-    equity: number;
-    note: string;
-  }>;
+  logs: ScalpLog[];
+  trades: ScalpClosedTrade[];
+  flows: ScalpFlow[];
   rules: string[];
 }
